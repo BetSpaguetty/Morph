@@ -6,9 +6,11 @@ struct TextView: View {
     @Environment(MorphKeyboardVisualConfig.self) private var keyboardConfig
     @Environment(CRTTextInputBridge.self) private var textInputBridge
 
-    @State private var interpretador = Interpretador()
+    @State private var interpretador: Interpretador
+    @State private var motor: MotorAoVivo
     @State private var scrollController = RetroScrollController()
     @State private var texto: String = ""
+    @AppStorage("morph.liveModeEnabled") private var liveModeEnabled = false
     @State private var modo: ModoChamadas = .umaChamada
     @State private var estrutura: EstruturaResposta = .partes
     @State private var comEvidencia: Bool = true
@@ -28,6 +30,14 @@ struct TextView: View {
     @State private var cachedWordSpacings: [CGFloat] = []
     @State private var cachedLayoutKey: Int = 0
     @State private var tarefaInterpretacao: Task<Void, Never>?
+    @State private var revealDates: [Int: Date] = [:]
+    @State private var lastRevealedWordCount = 0
+
+    init() {
+        let interpretador = Interpretador()
+        _interpretador = State(initialValue: interpretador)
+        _motor = State(initialValue: MotorAoVivo(interpretador: interpretador))
+    }
 
     private var trimmedText: String {
         texto.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -35,12 +45,31 @@ struct TextView: View {
 
     private var hasText: Bool { !trimmedText.isEmpty }
 
+    private var isShowingHybrid: Bool { liveModeEnabled && hasText }
+
     private var isShowingEditor: Bool {
-        isEditingText || interpretador.lote.isEmpty || !hasText
+        !isShowingHybrid && (isEditingText || interpretador.lote.isEmpty || !hasText)
     }
 
+    private var isTextInputActive: Bool { isShowingEditor || isShowingHybrid }
+
     private var isVirtualKeyboardVisible: Bool {
-        isShowingEditor && scrollController.isFocused && !isDismissingScreen
+        isTextInputActive && scrollController.isFocused && !isDismissingScreen
+    }
+
+    private var editorDocument: MorphEditorDocument {
+        MorphEditorTokenizer.tokenize(texto)
+    }
+
+    private var activeEditorWord: MorphEditorDocument.ActiveWord? {
+        guard isShowingHybrid, scrollController.isFocused else { return nil }
+        return editorDocument.activeWord(at: scrollController.caretUTF16Offset)
+    }
+
+    private var activeEditorWordID: Int? { activeEditorWord?.word.id }
+
+    private var activeEditorParagraphIndex: Int {
+        editorDocument.paragraphIndex(at: scrollController.caretUTF16Offset)
     }
 
     private var hasInterpretedCurrentText: Bool {
@@ -113,9 +142,16 @@ struct TextView: View {
             )
             .padding(.horizontal, metrics.horizontalOuterPadding)
             .padding(.vertical, metrics.verticalOuterPadding)
-            .onAppear { syncTextInputSession(metrics: metrics) }
+            .onAppear {
+                if liveModeEnabled {
+                    atualizarDocumento()
+                    iniciarModoAoVivoSeNecessario()
+                }
+                syncTextInputSession(metrics: metrics)
+            }
             .onChange(of: metrics) { _, newMetrics in syncTextInputSession(metrics: newMetrics) }
-            .onChange(of: isShowingEditor) { _, _ in syncTextInputSession(metrics: metrics) }
+            .onChange(of: isTextInputActive) { _, _ in syncTextInputSession(metrics: metrics) }
+            .onChange(of: isShowingHybrid) { _, _ in syncTextInputSession(metrics: metrics) }
             .onChange(of: scrollController.isFocused) { _, _ in syncTextInputSession(metrics: metrics) }
             .onChange(of: isVirtualKeyboardVisible) { _, visible in
                 if !visible && textInputBridge.keyboardStartYInCRT != -1.0 {
@@ -141,7 +177,44 @@ struct TextView: View {
                 onSelectExample: { novoTexto in selecionarExemplo(novoTexto) }
             )
         }
-        .onChange(of: texto) { _, _ in recomputarScoresPorPalavra() }
+        .onChange(of: texto) { _, novo in
+            if liveModeEnabled {
+                atualizarDocumento()
+                if motor.ativo {
+                    motor.textoMudou(novo)
+                } else {
+                    iniciarModoAoVivoSeNecessario()
+                }
+            }
+            recomputarScoresPorPalavra()
+        }
+        .onChange(of: liveModeEnabled) { _, ligado in
+            if ligado {
+                atualizarDocumento()
+                resetRevealDates()
+                iniciarModoAoVivoSeNecessario()
+            } else {
+                motor.desligar()
+            }
+            recomputarScoresPorPalavra()
+        }
+        .onChange(of: motor.ultimaLeitura?.id) { _, _ in
+            recomputarScoresPorPalavra()
+        }
+        .onChange(of: activeEditorWordID) { old, new in
+            if let old, old != new {
+                revealDates[old] = Date()
+            }
+        }
+        .onChange(of: interpretador.configuracao) { _, _ in
+            if liveModeEnabled {
+                if motor.ativo {
+                    motor.configuracaoMudou()
+                } else {
+                    iniciarModoAoVivoSeNecessario()
+                }
+            }
+        }
         .onChange(of: interpretador.lote.count) { _, _ in recomputarScoresPorPalavra() }
         .onChange(of: estrutura) { _, _ in recomputarScoresPorPalavra() }
         .onChange(of: filtros.limiar) { _, _ in recomputarScoresPorPalavra() }
@@ -150,6 +223,7 @@ struct TextView: View {
         .onDisappear {
             isDismissingScreen = true
             tarefaInterpretacao?.cancel()
+            motor.desligar()
             textInputBridge.session = nil
             textInputBridge.excludedFramesInCRT.removeAll()
             textInputBridge.keyboardStartYInCRT = -1.0
@@ -160,7 +234,44 @@ struct TextView: View {
 
     @ViewBuilder
     private func canvasArea(metrics: RetroFrameMetrics) -> some View {
-        if isShowingEditor {
+        if isShowingHybrid {
+            GeometryReader { geo in
+                let document = editorDocument
+                let plans = activeStagePlans
+                let spacings = cachedWordSpacings.count == plans.count
+                    ? cachedWordSpacings
+                    : MorphWordsCanvasView.computeWordSpacings(plans: plans)
+                let activeWord = scrollController.isFocused
+                    ? document.activeWord(at: scrollController.caretUTF16Offset)
+                    : nil
+                let activeParagraphIndex = document.paragraphIndex(at: scrollController.caretUTF16Offset)
+
+                MorphEditableScrollContainer(
+                    viewportSize: geo.size,
+                    activeWordID: activeWord?.word.wordIndex
+                ) {
+                    MorphEditableWordsView(
+                        document: document,
+                        plans: plans,
+                        wordSpacings: spacings,
+                        activeWord: activeWord,
+                        activeParagraphIndex: activeParagraphIndex,
+                        isFocused: scrollController.isFocused,
+                        revealDates: revealDates,
+                        stageReferenceDate: stageReferenceDate,
+                        maxAvailableWidth: max(180, geo.size.width - 56),
+                        onActivateWord: ativarPalavra
+                    )
+                }
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named(CRTCoordinateSpace.name))
+                } action: { frame in
+                    if textInputBridge.editorFrameInCRT != frame {
+                        textInputBridge.editorFrameInCRT = frame
+                    }
+                }
+            }
+        } else if isShowingEditor {
             ZStack(alignment: .trailing) {
                 RetroTextCanvasView(
                     scrollController: scrollController,
@@ -255,7 +366,7 @@ struct TextView: View {
     // MARK: - Sessão de Input, Navegação, Teclado e Execução da IA
 
     private func syncTextInputSession(metrics: RetroFrameMetrics) {
-        if isShowingEditor && !isDismissingScreen {
+        if isTextInputActive && !isDismissingScreen {
             textInputBridge.session = CRTTextInputBridge.Session(
                 text: $texto,
                 metrics: metrics,
@@ -263,6 +374,7 @@ struct TextView: View {
                 focusRequestID: focusRequestID,
                 useSystemKeyboard: false,
                 isVirtualKeyboardVisible: isVirtualKeyboardVisible,
+                allowsDirectHitTesting: !isShowingHybrid,
                 onKeyboardDismissed: aoAbaixarTeclado
             )
         } else {
@@ -274,6 +386,7 @@ struct TextView: View {
         isDismissingScreen = true
         suppressKeyboardTrigger = true
         tarefaInterpretacao?.cancel()
+        motor.desligar()
         scrollController.resignFocus()
         textInputBridge.session = nil
         router.pop()
@@ -296,6 +409,11 @@ struct TextView: View {
     private func aoAbaixarTeclado() {
         guard !isDismissingScreen, !suppressKeyboardTrigger, !showingSettingsSheet else { return }
         guard hasText else { return }
+
+        if liveModeEnabled {
+            motor.concluir()
+            return
+        }
 
         if hasInterpretedCurrentText {
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -322,7 +440,12 @@ struct TextView: View {
 
     private func recomputarScoresPorPalavra() {
         let tokens = wordTokens
-        let scores = interpretador.wordParameterScores(tokens: tokens, filtros: filtros)
+        let scores: [ParameterScores]
+        if liveModeEnabled {
+            scores = interpretador.liveWordParameterScores(tokens: tokens, filtros: filtros)
+        } else {
+            scores = interpretador.wordParameterScores(tokens: tokens, filtros: filtros)
+        }
         let plans = WordEffectResolver.resolvePhrase(
             tokens: tokens,
             scoresPerWord: scores,
@@ -334,9 +457,53 @@ struct TextView: View {
         cachedLayoutKey = MorphWordsCanvasView.computeLayoutKey(plans: plans)
     }
 
+    private func atualizarDocumento() {
+        let count = editorDocument.words.count
+        if count > lastRevealedWordCount {
+            let agora = Date()
+            for index in lastRevealedWordCount..<count {
+                revealDates[index] = agora
+            }
+        } else if count < lastRevealedWordCount {
+            revealDates = revealDates.filter { $0.key < count }
+        }
+        lastRevealedWordCount = count
+    }
+
+    private func resetRevealDates() {
+        let agora = Date()
+        revealDates = Dictionary(uniqueKeysWithValues: editorDocument.words.map { ($0.wordIndex, agora) })
+        lastRevealedWordCount = editorDocument.words.count
+    }
+
+    private func ativarPalavra(_ word: MorphEditorWord) {
+        suppressKeyboardTrigger = false
+        scrollController.setCaret(utf16Offset: word.range.upperBound, focus: true)
+    }
+
+    private func iniciarModoAoVivoSeNecessario() {
+        guard liveModeEnabled, hasText, !isDismissingScreen,
+              interpretador.indisponibilidade == nil else {
+            if motor.ativo { motor.desligar() }
+            return
+        }
+        if motor.ativo {
+            motor.textoMudou(texto)
+        } else {
+            motor.ligar(texto: texto)
+        }
+    }
+
     private func selecionarExemplo(_ novoTexto: String) {
         texto = novoTexto
-        executarInterpretacao(repeticoes: 1)
+        if liveModeEnabled {
+            atualizarDocumento()
+            motor.reiniciar(texto: novoTexto)
+            resetRevealDates()
+            recomputarScoresPorPalavra()
+        } else {
+            executarInterpretacao(repeticoes: 1)
+        }
     }
 
     private func executarInterpretacao(repeticoes: Int) {

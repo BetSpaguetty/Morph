@@ -12,6 +12,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 
 struct SettingsSheetView: View {
     @AppStorage("morph.sineToneEnabled") private var sineToneEnabled = true
+    @AppStorage("morph.liveModeEnabled") private var liveModeEnabled = false
     @Bindable var interpretador: Interpretador
     @Bindable var crtConfig: CRTBarrelConfig
     @Bindable var keyboardConfig: MorphKeyboardVisualConfig
@@ -105,6 +106,7 @@ struct SettingsSheetView: View {
                         case .som:
                             painelSom
                         case .ia:
+                            painelModoAoVivo
                             painelGemini
                             painelConfiguracaoExecucao
                             painelExemplos
@@ -277,6 +279,29 @@ struct SettingsSheetView: View {
     }
 
     // MARK: - 1. Configuração e Status da API do Gemini
+
+    private var painelModoAoVivo: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Interpretar enquanto escrevo", isOn: $liveModeEnabled)
+                    .font(FontRegistrationManager.chicago(size: 13))
+                    .disabled(interpretador.indisponibilidade != nil)
+
+                Text(liveModeEnabled
+                     ? "As palavras são interpretadas e animadas no próprio campo enquanto você escreve. A palavra em edição fica simples, sem efeitos. Ao fechar o teclado, o app faz uma leitura final."
+                     : "Desligado, o app mantém o fluxo atual: você escreve, fecha o teclado e só então as animações aparecem no palco.")
+                    .font(FontRegistrationManager.chicago(size: 11))
+                    .foregroundStyle(.secondary)
+
+                Text("O modo ao vivo usa uma chamada por atualização (intervalo mínimo de ~4,5 s), respeitando a cota do provedor.")
+                    .font(FontRegistrationManager.chicago(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        } label: {
+            Label("Modo ao vivo", systemImage: "waveform.path.ecg")
+                .font(FontRegistrationManager.chicago(size: 14))
+        }
+    }
 
     private var painelGemini: some View {
         GroupBox {

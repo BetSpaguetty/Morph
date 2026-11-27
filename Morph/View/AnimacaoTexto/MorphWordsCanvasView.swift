@@ -106,6 +106,7 @@ struct MorphFlowLayout: Layout {
     var lineSpacing: CGFloat = 18
     var wordSpacings: [CGFloat] = []
     var layoutKey: Int = 0
+    var centersRows: Bool = true
 
     struct Cache {
         var maxWidth: CGFloat = -1
@@ -143,7 +144,9 @@ struct MorphFlowLayout: Layout {
         var currentY = bounds.minY + max(0, (bounds.height - cache.totalHeight) / 2.0)
 
         for row in cache.rows {
-            var currentX = bounds.minX + max(0, (bounds.width - row.totalWidth) / 2.0)
+            var currentX = bounds.minX + (centersRows
+                ? max(0, (bounds.width - row.totalWidth) / 2.0)
+                : 0)
             for item in row.items {
                 guard item.index < subviews.count else { continue }
                 let centerX = currentX + item.size.width * 0.5

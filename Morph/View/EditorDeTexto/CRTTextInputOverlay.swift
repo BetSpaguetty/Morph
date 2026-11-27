@@ -14,6 +14,7 @@ final class CRTTextInputContainerView: UIView, UIGestureRecognizerDelegate {
     }
     var excludedFrames: [String: CGRect] = [:]
     var barrelTransform: CRTBarrelTransform = .identity
+    var allowsDirectHitTesting = true
 
     private lazy var crtTapRecognizer: UITapGestureRecognizer = {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleWarpedTap(_:)))
@@ -44,7 +45,8 @@ final class CRTTextInputContainerView: UIView, UIGestureRecognizerDelegate {
 
     /// Remapeia cada toque pela função exata do shader barril antes de decidir se pertence ao editor.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard isUserInteractionEnabled, !isHidden, alpha > 0.01, !editorFrame.isEmpty else {
+        guard allowsDirectHitTesting,
+              isUserInteractionEnabled, !isHidden, alpha > 0.01, !editorFrame.isEmpty else {
             return nil
         }
         let logical = barrelTransform.screenToLogical(point)
@@ -91,6 +93,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
     let editorFrame: CGRect
     let excludedFrames: [String: CGRect]
     let barrelTransform: CRTBarrelTransform
+    let allowsDirectHitTesting: Bool
 
     init(
         session: CRTTextInputBridge.Session,
@@ -103,6 +106,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         self.editorFrame = editorFrame
         self.excludedFrames = excludedFrames
         self.barrelTransform = barrelTransform
+        self.allowsDirectHitTesting = session.allowsDirectHitTesting
     }
 
     func makeCoordinator() -> Coordinator {
@@ -115,10 +119,12 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         tv.delegate = context.coordinator
         tv.useSystemKeyboard = session.useSystemKeyboard
         tv.text = text
+        session.scrollController.caretUTF16Offset = tv.selectedRange.location
 
         container.editorFrame = editorFrame
         container.excludedFrames = excludedFrames
         container.barrelTransform = barrelTransform
+        container.allowsDirectHitTesting = allowsDirectHitTesting
         applyLayout(to: tv)
 
         let controller = session.scrollController
@@ -145,6 +151,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         uiView.editorFrame = editorFrame
         uiView.excludedFrames = excludedFrames
         uiView.barrelTransform = barrelTransform
+        uiView.allowsDirectHitTesting = allowsDirectHitTesting
 
         if tv.useSystemKeyboard != session.useSystemKeyboard {
             tv.useSystemKeyboard = session.useSystemKeyboard
@@ -155,6 +162,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
             tv.text = text
             let maxLoc = (text as NSString).length
             tv.selectedRange = NSRange(location: min(selected.location, maxLoc), length: 0)
+            controller.caretUTF16Offset = tv.selectedRange.location
         }
 
         applyLayout(to: tv)
@@ -247,6 +255,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             parent.text = textView.text ?? ""
+            parent.session.scrollController.caretUTF16Offset = textView.selectedRange.location
             if let retro = textView as? RetroCaretTextView {
                 retro.markMirrorDirty()
                 retro.updateCaretBlinkState(resetBlink: true)
@@ -256,6 +265,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            parent.session.scrollController.caretUTF16Offset = textView.selectedRange.location
             if let retro = textView as? RetroCaretTextView {
                 retro.updateCaretBlinkState(resetBlink: true)
                 retro.onVisualChanged?()

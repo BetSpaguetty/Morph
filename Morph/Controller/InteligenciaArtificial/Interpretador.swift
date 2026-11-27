@@ -60,6 +60,8 @@ final class Interpretador {
     var erro: String?
 
     var orcamento = OrcamentoChamadas()
+    private(set) var estabilizador = Estabilizador()
+    var limiaresEstabilizacao = LimiaresEstabilizacao()
     private var orcamentoEmUso: OrcamentoChamadas?
     private var prioridadeEmUso: PrioridadeChamada = .diagnostico
 
@@ -188,6 +190,71 @@ final class Interpretador {
         }
         progresso = ""
         executando = false
+    }
+
+    // MARK: - Execução incremental (modo ao vivo)
+
+    func executarAoVivo(texto: String) async throws -> Execucao {
+        try await executarUma(texto: texto, numero: 1, de: 1, modo: .umaChamada,
+                              estrutura: .partes, comEvidencia: true, deterministico: false,
+                              prefixo: "Ao vivo", config: configuracao,
+                              orcamento: orcamento, prioridade: .aoVivo)
+    }
+
+    func executarConcluir(texto: String) async throws -> Execucao {
+        try await executarUma(texto: texto, numero: 1, de: 1, modo: .porGrupo,
+                              estrutura: .partes, comEvidencia: true, deterministico: false,
+                              prefixo: "Concluir", config: configuracao,
+                              orcamento: orcamento, prioridade: .concluir)
+    }
+
+    // MARK: - Estabilização ao vivo
+
+    var configuracaoLeituraAoVivo: ConfiguracaoLeitura {
+        ConfiguracaoLeitura(modo: .umaChamada, estrutura: .partes, comEvidencia: true,
+                            deterministico: false, provedor: provedor,
+                            modelo: configuracao.modelo)
+    }
+
+    var estabilizacaoAoVivoCompativel: Bool {
+        estabilizador.configuracaoLeitura == configuracaoLeituraAoVivo
+    }
+
+    func prepararEstabilizacaoAoVivo(texto: String) {
+        estabilizador.preparar(configuracao: ConfiguracaoEstabilizacao(
+            texto: texto, modo: .umaChamada, estrutura: .partes, comEvidencia: true,
+            deterministico: false, provedor: provedor, modelo: configuracao.modelo
+        ))
+    }
+
+    @discardableResult
+    func atualizarTextoAoVivo(_ texto: String) -> ResultadoAtualizacaoTexto {
+        estabilizador.atualizarTexto(texto)
+    }
+
+    func registrarSnapshotAoVivo() -> SnapshotTexto {
+        estabilizador.registrarSnapshot()
+    }
+
+    @discardableResult
+    func aplicarAoVivo(_ execucao: Execucao, snapshot: SnapshotTexto) -> ResultadoAplicacao {
+        estabilizador.aplicar(execucao, snapshot: snapshot, ignorarModo: true)
+    }
+
+    var leiturasEstabilizadas: Int { estabilizador.leituras }
+
+    var textoEstabilizado: String { estabilizador.textoAtual }
+
+    func resultadoEstabilizado(_ id: String) -> ResultadoEstabilizado? {
+        estabilizador.resultado(id: id, limiares: limiaresEstabilizacao)
+    }
+
+    func resumoEstabilizacao() -> ResumoEstabilizacao {
+        estabilizador.resumo(limiares: limiaresEstabilizacao)
+    }
+
+    func reiniciarEstabilizacao() {
+        estabilizador.reiniciar()
     }
 
     private func executarGrupo(_ g: GrupoChamada, estrutura: EstruturaResposta,
@@ -1218,6 +1285,53 @@ final class Interpretador {
             var scores = ParameterScores()
             for param in MorphParameter.allCases {
                 scores[param] = Int(((mapa[param] ?? 0) / divisor).rounded())
+            }
+            return scores
+        }
+    }
+
+    /// Scores por palavra obtidos exclusivamente das leituras estabilizadas do modo ao vivo.
+    func liveWordParameterScores(tokens: [String], filtros: Filtros) -> [ParameterScores] {
+        guard !tokens.isEmpty else { return [] }
+        let textoBase = estabilizador.textoAtual
+        let faixas = Self.faixasDosTokens(tokens: tokens, em: textoBase)
+        guard !faixas.isEmpty else {
+            return Array(repeating: ParameterScores(), count: tokens.count)
+        }
+
+        var somasPorPalavra = Array(
+            repeating: Dictionary(uniqueKeysWithValues: MorphParameter.allCases.map { ($0, 0.0) }),
+            count: tokens.count
+        )
+
+        for param in MorphParameter.allCases {
+            guard let res = resultadoEstabilizado(param.catalogoId),
+                  res.ativo, !res.partes.isEmpty else { continue }
+
+            for (idx, faixa) in faixas.enumerated() {
+                var melhorNivel: Int?
+                for parte in res.partes {
+                    let intersecta = max(parte.inicioUTF16, faixa.lowerBound)
+                        < min(parte.fimUTF16, faixa.upperBound)
+                    guard intersecta else { continue }
+                    let nivel = Int(parte.nivel.rounded())
+                    guard abs(nivel) >= filtros.limiar, nivel != 0 else { continue }
+                    if let atual = melhorNivel {
+                        if abs(nivel) > abs(atual) { melhorNivel = nivel }
+                    } else {
+                        melhorNivel = nivel
+                    }
+                }
+                if let nivel = melhorNivel {
+                    somasPorPalavra[idx][param, default: 0] += Double(nivel)
+                }
+            }
+        }
+
+        return somasPorPalavra.map { mapa in
+            var scores = ParameterScores()
+            for param in MorphParameter.allCases {
+                scores[param] = Int((mapa[param] ?? 0).rounded())
             }
             return scores
         }
