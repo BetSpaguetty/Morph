@@ -56,7 +56,10 @@ private struct CRTHitAdjustedModifier: ViewModifier {
             .onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .named(CRTCoordinateSpace.name))
             } action: { frame in
-                if logicalFrame != frame {
+                if abs(logicalFrame.minX - frame.minX) > 0.5
+                    || abs(logicalFrame.minY - frame.minY) > 0.5
+                    || abs(logicalFrame.width - frame.width) > 0.5
+                    || abs(logicalFrame.height - frame.height) > 0.5 {
                     logicalFrame = frame
                 }
             }

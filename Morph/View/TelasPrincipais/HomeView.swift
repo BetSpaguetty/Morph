@@ -8,6 +8,7 @@ import SwiftUI
 
 struct HomeView: View {
     @Environment(MorphRouter.self) private var router
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
 
     // Tom marrom-oliva profundo e quente para integrar a logo à iluminação amarelada da tela
     private let logoTopColor = Color(red: 0.235, green: 0.200, blue: 0.086)    // #3C3316
@@ -30,10 +31,17 @@ struct HomeView: View {
                     .opacity(0.90)
             }
             .frame(width: 620, height: 200)
-            .blendMode(.multiply)
 
             Button {
-                router.push(.editor(fileID: nil))
+                let openEditor = {
+                    guard router.current == nil else { return }
+                    router.push(.editor(fileID: nil))
+                }
+                if let tonePlayer {
+                    tonePlayer.duckAndPerform(hold: 0.40, action: openEditor)
+                } else {
+                    openEditor()
+                }
             } label: {
                 Image("botao_create")
                     .resizable()
@@ -44,7 +52,15 @@ struct HomeView: View {
             .buttonStyle(.plain)
 
             Button {
-                router.push(.files)
+                let openFiles = {
+                    guard router.current == nil else { return }
+                    router.push(.files)
+                }
+                if let tonePlayer {
+                    tonePlayer.duckAndPerform(hold: 0.30, action: openFiles)
+                } else {
+                    openFiles()
+                }
             } label: {
                 Image("botao_files")
                     .resizable()

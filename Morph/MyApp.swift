@@ -6,14 +6,18 @@ import SwiftUI
     @State private var tonePlayer = SineTonePlayer()
 
     init() {
+        FontRegistrationManager.warmUpInBackground()
         #if DEBUG
         MorphRendererSelfCheck.runSelfCheck()
+        SineTonePlayer.runSelfCheck()
+        MorphVirtualKeyboardView.verifyKeyboardMathOnce()
         #endif
     }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environment(tonePlayer)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     syncTone(for: phase)
                 }

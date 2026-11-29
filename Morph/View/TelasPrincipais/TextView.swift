@@ -6,6 +6,7 @@ struct TextView: View {
     @Environment(MorphKeyboardVisualConfig.self) private var keyboardConfig
     @Environment(CRTTextInputBridge.self) private var textInputBridge
     @Environment(SavedFilesStore.self) private var savedFilesStore
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
 
     init(fileID: UUID? = nil) {
         _activeSavedFileID = State(initialValue: fileID)
@@ -82,7 +83,7 @@ struct TextView: View {
                     onSettings: abrirConfiguracoes,
                     onSave: salvarArquivo,
                     isSaved: activeSavedFileID != nil && savedTextSnapshot == texto,
-                    onTapEmptySpace: { scrollController.resignFocus() }
+                    onTapEmptySpace: { dispensarTecladoComProtecaoDeAudio() }
                 )
                 .zIndex(1)
 
@@ -101,13 +102,13 @@ struct TextView: View {
                         startsCapitalized: texto.isEmpty,
                         onInsert: { scrollController.insertText($0) },
                         onDeleteBackward: { scrollController.deleteBackward() },
-                        onDismiss: { scrollController.resignFocus() }
+                        onDismiss: { dispensarTecladoComProtecaoDeAudio() }
                     )
                     .zIndex(2)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: isVirtualKeyboardVisible)
+            .animation(showingSettingsSheet ? nil : .easeInOut(duration: 0.2), value: isVirtualKeyboardVisible)
             .clipShape(RoundedRectangle(cornerSize: metrics.cornerSize, style: .circular))
             .overlay(
                 RetroWindowFrameShape(metrics: metrics)
@@ -162,7 +163,11 @@ struct TextView: View {
         } message: {
             Text(saveAlertMessage ?? "")
         }
-        .onChange(of: texto) { _, _ in recomputarScoresPorPalavra() }
+        .onChange(of: texto) { _, _ in
+            // Evita recalcular planos de animação a cada letra digitada enquanto o palco está oculto.
+            guard !isShowingEditor, !interpretador.lote.isEmpty else { return }
+            recomputarScoresPorPalavra()
+        }
         .onChange(of: interpretador.lote.count) { _, _ in recomputarScoresPorPalavra() }
         .onChange(of: estrutura) { _, _ in recomputarScoresPorPalavra() }
         .onChange(of: filtros.limiar) { _, _ in recomputarScoresPorPalavra() }
@@ -326,10 +331,30 @@ struct TextView: View {
         }
     }
 
+    private func dispensarTecladoComProtecaoDeAudio() {
+        guard scrollController.isFocused else { return }
+        let dismiss = {
+            scrollController.resignFocus()
+        }
+        // Protege tanto o `resignFirstResponder()` quanto a primeira inicialização da IA em texto novo ou salvo.
+        if let tonePlayer {
+            tonePlayer.duckAndPerform(hold: hasInterpretedCurrentText ? 0.35 : 0.55, action: dismiss)
+        } else {
+            dismiss()
+        }
+    }
+
     private func abrirConfiguracoes() {
-        suppressKeyboardTrigger = true
-        scrollController.resignFocus()
-        showingSettingsSheet = true
+        let openSheet = {
+            suppressKeyboardTrigger = true
+            scrollController.resignFocus()
+            showingSettingsSheet = true
+        }
+        if let tonePlayer {
+            tonePlayer.duckAndPerform(hold: 0.42, action: openSheet)
+        } else {
+            openSheet()
+        }
     }
 
     private func voltarParaEdicao() {
@@ -345,6 +370,9 @@ struct TextView: View {
         guard hasText else { return }
 
         if hasInterpretedCurrentText {
+            if cachedWordPlans.count != wordTokens.count {
+                recomputarScoresPorPalavra()
+            }
             withAnimation(.easeInOut(duration: 0.2)) {
                 isEditingText = false
             }

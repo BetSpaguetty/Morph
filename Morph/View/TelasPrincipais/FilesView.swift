@@ -3,6 +3,7 @@ import SwiftUI
 struct FilesView: View {
     @Environment(MorphRouter.self) private var router
     @Environment(SavedFilesStore.self) private var savedFilesStore
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
 
     @State private var scrollOffset: CGFloat = 0
     @State private var dragStartOffset: CGFloat? = nil
@@ -112,7 +113,15 @@ struct FilesView: View {
                     } else {
                         ForEach(savedFilesStore.files) { file in
                             SavedFileRow(file: file, scale: metrics.headerScale) {
-                                router.push(.editor(fileID: file.id))
+                                let openFile = {
+                                    guard router.current == .files else { return }
+                                    router.push(.editor(fileID: file.id))
+                                }
+                                if let tonePlayer {
+                                    tonePlayer.duckAndPerform(hold: 0.40, action: openFile)
+                                } else {
+                                    openFile()
+                                }
                             }
                         }
                     }
@@ -193,11 +202,15 @@ private struct SavedFileRow: View {
         .accessibilityLabel("\(file.name), salvo em \(dateLabel)")
     }
 
-    private var dateLabel: String {
+    private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "pt_BR")
         formatter.dateFormat = "dd/MM"
-        return formatter.string(from: file.savedAt)
+        return formatter
+    }()
+
+    private var dateLabel: String {
+        Self.dateFormatter.string(from: file.savedAt)
     }
 }
 
