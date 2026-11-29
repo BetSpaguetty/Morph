@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-struct SavedMorphFile: Identifiable, Codable, Hashable {
+nonisolated struct SavedMorphFile: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var name: String
     var savedAt: Date
@@ -10,15 +10,15 @@ struct SavedMorphFile: Identifiable, Codable, Hashable {
 @MainActor
 @Observable
 final class SavedFilesStore {
-    private(set) var files: [SavedMorphFile]
+    private(set) var files: [SavedMorphFile] = []
 
-    private let fileManager = FileManager.default
-    private let folderName = "MorphFiles"
-    private let indexName = "index.json"
+    @ObservationIgnored private let fileManager = FileManager.default
+    @ObservationIgnored private let folderName = "MorphFiles"
+    @ObservationIgnored private let indexName = "index.json"
+    @ObservationIgnored private var reloadGeneration: Int = 0
 
     init() {
-        files = []
-        loadIndex()
+        reload()
     }
 
     @discardableResult
@@ -38,6 +38,7 @@ final class SavedFilesStore {
         }
 
         files.sort { $0.savedAt > $1.savedAt }
+        reloadGeneration &+= 1
         try persistIndex()
         return file
     }
@@ -49,13 +50,31 @@ final class SavedFilesStore {
         return try String(contentsOf: fileURL(named: file.name), encoding: .utf8)
     }
 
+    /// Executa a leitura e varredura de disco fora da Main Thread para não travar transições para a tela de Arquivos.
     func reload() {
-        loadIndex()
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        let folder = folderURL
+        let index = indexURL
+        let documents = documentsURL
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let loaded = Self.scanSavedFilesOnDisk(folderURL: folder, indexURL: index, documentsURL: documents)
+            await MainActor.run { [weak self] in
+                guard let self, self.reloadGeneration == gen else { return }
+                if self.files != loaded {
+                    self.files = loaded
+                }
+            }
+        }
+    }
+
+    private var documentsURL: URL {
+        fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
     private var folderURL: URL {
-        fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(folderName, isDirectory: true)
+        documentsURL.appendingPathComponent(folderName, isDirectory: true)
     }
 
     private var indexURL: URL {
@@ -64,12 +83,11 @@ final class SavedFilesStore {
 
     private func fileURL(named name: String) -> URL {
         let managedURL = folderURL.appendingPathComponent(name)
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(name)
-        if fileManager.fileExists(atPath: managedURL.path) || !fileManager.fileExists(atPath: documentsURL.path) {
+        let rootURL = documentsURL.appendingPathComponent(name)
+        if fileManager.fileExists(atPath: managedURL.path) || !fileManager.fileExists(atPath: rootURL.path) {
             return managedURL
         }
-        return documentsURL
+        return rootURL
     }
 
     private func nextFileName() -> String {
@@ -80,9 +98,19 @@ final class SavedFilesStore {
         return "morph\(number).txt"
     }
 
-    private func loadIndex() {
+    private func persistIndex() throws {
+        try Self.writeIndex(files, folderURL: folderURL, indexURL: indexURL)
+    }
+
+    private nonisolated static func scanSavedFilesOnDisk(
+        folderURL: URL,
+        indexURL: URL,
+        documentsURL: URL
+    ) -> [SavedMorphFile] {
+        let fm = FileManager.default
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+
         let decoded: [SavedMorphFile]
         if let data = try? Data(contentsOf: indexURL),
            let savedFiles = try? decoder.decode([SavedMorphFile].self, from: data) {
@@ -91,35 +119,38 @@ final class SavedFilesStore {
             decoded = []
         }
 
-        // Rebuild missing index entries from text files that are still on disk.
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let urls = [folderURL, documentsURL].flatMap { directory in
-            (try? fileManager.contentsOfDirectory(
+            (try? fm.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: [.contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             )) ?? []
         }
         let knownByName = Dictionary(decoded.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-        files = Dictionary(urls.filter { $0.pathExtension.lowercased() == "txt" }.map { ($0.lastPathComponent, $0) }, uniquingKeysWith: { first, _ in first })
-            .values
-            .compactMap { url in
-                if let known = knownByName[url.lastPathComponent] {
-                    return known
-                }
-                guard let modifiedAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
-                    return nil
-                }
-                return SavedMorphFile(id: UUID(), name: url.lastPathComponent, savedAt: modifiedAt)
-            }.sorted { $0.savedAt > $1.savedAt }
-
-        if Set(files.map(\.name)) != Set(decoded.map(\.name)) {
-            try? persistIndex()
+        let result = Dictionary(
+            urls.filter { $0.pathExtension.lowercased() == "txt" }.map { ($0.lastPathComponent, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        .values
+        .compactMap { url -> SavedMorphFile? in
+            if let known = knownByName[url.lastPathComponent] {
+                return known
+            }
+            guard let modifiedAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
+                return nil
+            }
+            return SavedMorphFile(id: UUID(), name: url.lastPathComponent, savedAt: modifiedAt)
         }
+        .sorted { $0.savedAt > $1.savedAt }
+
+        if Set(result.map(\.name)) != Set(decoded.map(\.name)) {
+            try? writeIndex(result, folderURL: folderURL, indexURL: indexURL)
+        }
+        return result
     }
 
-    private func persistIndex() throws {
-        try fileManager.createDirectory(at: folderURL, withIntermediateDirectories: true, attributes: nil)
+    private nonisolated static func writeIndex(_ files: [SavedMorphFile], folderURL: URL, indexURL: URL) throws {
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true, attributes: nil)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(files)

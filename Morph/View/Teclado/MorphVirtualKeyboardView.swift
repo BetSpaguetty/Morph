@@ -10,14 +10,6 @@ private struct AccentPopoverState: Equatable {
     var hasSlid: Bool
 }
 
-private struct MorphKeyFramesPreferenceKey: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-    }
-}
-
 // MARK: - Teclado Virtual Integrado à Tela CRT
 
 struct MorphVirtualKeyboardView: View {
@@ -41,7 +33,6 @@ struct MorphVirtualKeyboardView: View {
     @State private var lastLogicalPoint: CGPoint = .zero
     @State private var lastShiftTapDate: Date?
 
-    @State private var keyFramesInCRT: [String: CGRect] = [:]
     @State private var keyboardFrameInCRT: CGRect = .zero
 
     @State private var longPressTask: Task<Void, Never>?
@@ -50,6 +41,7 @@ struct MorphVirtualKeyboardView: View {
     private static let popoverFill = Color(red: 238.0 / 255.0, green: 230.0 / 255.0, blue: 184.0 / 255.0)
     private static let keyFillColor = Color(red: 247.0 / 255.0, green: 241.0 / 255.0, blue: 208.0 / 255.0)
     private static let trayBackgroundColor = Color(red: 207.0 / 255.0, green: 196.0 / 255.0, blue: 144.0 / 255.0)
+    private static let supportsTapticEngine = UIDevice.current.userInterfaceIdiom == .phone
     private static let impactGenerator = UIImpactFeedbackGenerator(style: .light)
     private static let selectionGenerator = UISelectionFeedbackGenerator()
 
@@ -70,9 +62,6 @@ struct MorphVirtualKeyboardView: View {
         self.onDeleteBackward = onDeleteBackward
         self.onDismiss = onDismiss
         _shiftState = State(initialValue: startsCapitalized ? .once : .off)
-        #if DEBUG
-        Self.verifyKeyboardMathOnce()
-        #endif
     }
 
     private var kbMetrics: MorphKeyboardMetrics {
@@ -101,7 +90,7 @@ struct MorphVirtualKeyboardView: View {
             }
         }
         .padding(.horizontal, m.horizontalPadding)
-        .padding(.top, m.topPadding + (visualConfig.trayBackgroundEnabled ? (m.isCompactHeight ? 3 : 6) : 0))
+        .padding(.top, m.topPadding + trayExtraTop(metrics: m))
         .padding(.bottom, m.bottomPadding)
         .frame(maxWidth: .infinity)
         .background {
@@ -111,17 +100,17 @@ struct MorphVirtualKeyboardView: View {
         }
         .contentShape(Rectangle())
         .crtHitAdjusted()
-        .onPreferenceChange(MorphKeyFramesPreferenceKey.self) { frames in
-            keyFramesInCRT = frames
-        }
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named(CRTCoordinateSpace.name))
         } action: { frame in
-            if keyboardFrameInCRT != frame {
+            if abs(keyboardFrameInCRT.minX - frame.minX) > 0.5
+                || abs(keyboardFrameInCRT.minY - frame.minY) > 0.5
+                || abs(keyboardFrameInCRT.width - frame.width) > 0.5
+                || abs(keyboardFrameInCRT.height - frame.height) > 0.5 {
                 keyboardFrameInCRT = frame
             }
             let nextStartY = frame.isEmpty ? -1.0 : frame.minY
-            if textInputBridge.keyboardStartYInCRT != nextStartY {
+            if abs(textInputBridge.keyboardStartYInCRT - nextStartY) > 1.5 {
                 textInputBridge.keyboardStartYInCRT = nextStartY
             }
         }
@@ -182,17 +171,17 @@ struct MorphVirtualKeyboardView: View {
 
         return ZStack {
             if visualConfig.keyShadowEnabled {
+                // Sombra vetorial sem `.blur(...)` individual: elimina 32 passes Gaussian offscreen por frame dentro do shader CRT.
                 KeyBottomShadowShape(cornerRadius: cornerRadius)
                     .stroke(
-                        RetroTerminalStyle.ink.opacity(isPressed ? 0.14 : 0.30),
+                        RetroTerminalStyle.ink.opacity(isPressed ? 0.12 : 0.24),
                         style: StrokeStyle(
                             lineWidth: max(2.2, metrics.strokeWidth * 1.15),
                             lineCap: .round,
                             lineJoin: .round
                         )
                     )
-                    .offset(y: isPressed ? 0.8 : 2.5)
-                    .blur(radius: isPressed ? 0.4 : 1.0)
+                    .offset(y: isPressed ? 0.8 : 2.3)
             }
 
             ZStack {
@@ -212,14 +201,6 @@ struct MorphVirtualKeyboardView: View {
             .offset(y: pressDrop)
         }
         .frame(width: width, height: height)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: MorphKeyFramesPreferenceKey.self,
-                    value: [key.id: proxy.frame(in: .named(CRTCoordinateSpace.name))]
-                )
-            }
-        )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel(for: key))
         .accessibilityAddTraits(.isButton)
@@ -361,7 +342,9 @@ struct MorphVirtualKeyboardView: View {
                 let nextIdx = accent.layout.index(forKeyboardX: localX, optionCount: accent.options.count)
                 if nextIdx != accent.selectedIndex {
                     accent.selectedIndex = nextIdx
-                    Self.selectionGenerator.selectionChanged()
+                    if Self.supportsTapticEngine {
+                        Self.selectionGenerator.selectionChanged()
+                    }
                 }
             }
             accentState = accent
@@ -369,7 +352,8 @@ struct MorphVirtualKeyboardView: View {
         }
 
         // Se o dedo arrastar para longe da tecla antes de abrir o popover, cancela o toque
-        if let activeID = pressedKeyID, let frame = keyFramesInCRT[activeID] {
+        if let activeID = pressedKeyID,
+           let frame = keyFrameInCRT(for: activeID, rows: rows, metrics: metrics) {
             let expanded = frame.insetBy(dx: -metrics.unitKeyWidth * 0.65, dy: -metrics.keyHeight * 0.75)
             if !expanded.contains(logicalPoint) {
                 cancelTimers()
@@ -405,7 +389,9 @@ struct MorphVirtualKeyboardView: View {
 
     private func beginPress(on key: MorphKeySpec, at logicalPoint: CGPoint, metrics: MorphKeyboardMetrics) {
         pressedKeyID = key.id
-        Self.impactGenerator.impactOccurred()
+        if Self.supportsTapticEngine {
+            Self.impactGenerator.impactOccurred()
+        }
 
         switch key.action {
         case .shift:
@@ -467,7 +453,8 @@ struct MorphVirtualKeyboardView: View {
     }
 
     private func openAccentPopover(for key: MorphKeySpec, metrics: MorphKeyboardMetrics) {
-        guard let keyFrameCRT = keyFramesInCRT[key.id], !keyboardFrameInCRT.isEmpty else { return }
+        guard !keyboardFrameInCRT.isEmpty,
+              let keyFrameCRT = keyFrameInCRT(for: key.id, rows: currentRows, metrics: metrics) else { return }
         let options = MorphKeyboardLayout.resolvedAccentOptions(for: key, uppercase: shiftState.isUppercase)
         guard !options.isEmpty else { return }
 
@@ -480,8 +467,10 @@ struct MorphVirtualKeyboardView: View {
             metrics: metrics
         )
 
-        Self.selectionGenerator.prepare()
-        Self.impactGenerator.impactOccurred(intensity: 0.75)
+        if Self.supportsTapticEngine {
+            Self.selectionGenerator.prepare()
+            Self.impactGenerator.impactOccurred(intensity: 0.75)
+        }
 
         accentState = AccentPopoverState(
             keyID: key.id,
@@ -519,16 +508,63 @@ struct MorphVirtualKeyboardView: View {
         accentState = nil
     }
 
+    private func trayExtraTop(metrics: MorphKeyboardMetrics) -> CGFloat {
+        visualConfig.trayBackgroundEnabled ? (metrics.isCompactHeight ? 3 : 6) : 0
+    }
+
+    /// Calcula os retângulos das teclas diretamente das métricas e do frame único do teclado (zero GeometryReader por tecla).
+    private static func computeKeyFrames(
+        rows: [[MorphKeySpec]],
+        metrics: MorphKeyboardMetrics,
+        trayExtraTop: CGFloat,
+        keyboardFrame: CGRect
+    ) -> [(MorphKeySpec, CGRect)] {
+        guard !keyboardFrame.isEmpty else { return [] }
+        var result: [(MorphKeySpec, CGRect)] = []
+        result.reserveCapacity(32)
+
+        var currentY = keyboardFrame.minY + metrics.topPadding + trayExtraTop
+        for (rowIndex, row) in rows.enumerated() {
+            let isBottomRow = rowIndex == rows.count - 1
+            let rowHeight = isBottomRow ? metrics.bottomRowHeight : metrics.keyHeight
+            let rowWidth = row.reduce(CGFloat(0)) { $0 + metrics.keyWidth(for: $1.widthWeight) }
+                + metrics.columnSpacing * CGFloat(max(0, row.count - 1))
+            var currentX = keyboardFrame.minX + (keyboardFrame.width - rowWidth) * 0.5
+
+            for key in row {
+                let w = metrics.keyWidth(for: key.widthWeight)
+                result.append((key, CGRect(x: currentX, y: currentY, width: w, height: rowHeight)))
+                currentX += w + metrics.columnSpacing
+            }
+            currentY += rowHeight + metrics.rowSpacing
+        }
+        return result
+    }
+
+    private func keyFrameInCRT(for keyID: String, rows: [[MorphKeySpec]], metrics: MorphKeyboardMetrics) -> CGRect? {
+        Self.computeKeyFrames(
+            rows: rows,
+            metrics: metrics,
+            trayExtraTop: trayExtraTop(metrics: metrics),
+            keyboardFrame: keyboardFrameInCRT
+        ).first(where: { $0.0.id == keyID })?.1
+    }
+
     private func hitTestKey(
         at logicalPoint: CGPoint,
         in rows: [[MorphKeySpec]],
         metrics: MorphKeyboardMetrics
     ) -> MorphKeySpec? {
-        let allKeys = rows.flatMap { $0 }
+        let keyFrames = Self.computeKeyFrames(
+            rows: rows,
+            metrics: metrics,
+            trayExtraTop: trayExtraTop(metrics: metrics),
+            keyboardFrame: keyboardFrameInCRT
+        )
 
         // 1. Acerto exato dentro do retângulo lógico da tecla
-        for key in allKeys {
-            if let frame = keyFramesInCRT[key.id], frame.contains(logicalPoint) {
+        for (key, frame) in keyFrames {
+            if frame.contains(logicalPoint) {
                 return key
             }
         }
@@ -538,8 +574,7 @@ struct MorphVirtualKeyboardView: View {
         var bestKey: MorphKeySpec?
         var bestDistSq = maxGap * maxGap
 
-        for key in allKeys {
-            guard let frame = keyFramesInCRT[key.id] else { continue }
+        for (key, frame) in keyFrames {
             let dx = max(frame.minX - logicalPoint.x, 0, logicalPoint.x - frame.maxX)
             let dy = max(frame.minY - logicalPoint.y, 0, logicalPoint.y - frame.maxY)
             let distSq = dx * dx + dy * dy
@@ -578,7 +613,7 @@ struct MorphVirtualKeyboardView: View {
     #if DEBUG
     private static var didVerifyMath = false
 
-    private static func verifyKeyboardMathOnce() {
+    static func verifyKeyboardMathOnce() {
         guard !didVerifyMath else { return }
         didVerifyMath = true
 
@@ -645,6 +680,17 @@ struct MorphVirtualKeyboardView: View {
         assert(cfg.isFlatState && !cfg.isDefaultState)
         cfg.restoreDefaults()
         assert(cfg.isDefaultState)
+
+        // 6. Cálculo matemático de retângulos das teclas (substitui os 32 GeometryReaders)
+        let kbRect = CGRect(x: 20, y: 300, width: body.width, height: km.totalHeight + 6)
+        let computed = computeKeyFrames(
+            rows: MorphKeyboardLayout.rows(for: .letters),
+            metrics: km,
+            trayExtraTop: 6,
+            keyboardFrame: kbRect
+        )
+        assert(computed.count == 32)
+        assert(computed.allSatisfy { kbRect.insetBy(dx: -1, dy: -1).contains($0.1) })
     }
     #endif
 }

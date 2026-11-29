@@ -14,7 +14,9 @@ final class FontRegistrationManager {
 
     static let shared = FontRegistrationManager()
 
-    private var hasRegisteredFonts = false
+    private let registrationLock = NSLock()
+    private nonisolated(unsafe) var hasRegisteredFonts = false
+    private var fontAvailabilityCache: [String: Bool] = [:]
 
     private init() {
         registerAllBundledFonts()
@@ -25,9 +27,24 @@ final class FontRegistrationManager {
         return .custom("ChicagoFLF", size: size)
     }
 
-    func registerAllBundledFonts() {
-        guard !hasRegisteredFonts else { return }
-        hasRegisteredFonts = true
+    /// Pré-aquece o registro de fontes fora da Main Thread para evitar hitch na primeira troca de tela/ajustes.
+    static func warmUpInBackground() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.registerAllFontsInBundle()
+        }
+    }
+
+    private nonisolated static let bundleRegistrationLock = NSLock()
+    private nonisolated(unsafe) static var didRegisterBundleFonts = false
+
+    private nonisolated static func registerAllFontsInBundle() {
+        bundleRegistrationLock.lock()
+        if didRegisterBundleFonts {
+            bundleRegistrationLock.unlock()
+            return
+        }
+        didRegisterBundleFonts = true
+        bundleRegistrationLock.unlock()
 
         let extensions = ["ttf", "TTF", "otf", "OTF"]
         var urlsToRegister: [URL] = []
@@ -38,8 +55,9 @@ final class FontRegistrationManager {
             }
         }
 
-        // Caso alguma subpasta tenha sido preservada dentro do bundle
-        if let resourceURL = Bundle.main.resourceURL,
+        // Só varre subpastas do bundle se o lookup direto na raiz não encontrou fontes.
+        if urlsToRegister.isEmpty,
+           let resourceURL = Bundle.main.resourceURL,
            let enumerator = FileManager.default.enumerator(at: resourceURL, includingPropertiesForKeys: nil) {
             for case let fileURL as URL in enumerator {
                 if extensions.contains(fileURL.pathExtension) {
@@ -54,6 +72,24 @@ final class FontRegistrationManager {
             seenPaths.insert(url.path)
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         }
+    }
+
+    func registerAllBundledFonts() {
+        registrationLock.lock()
+        let alreadyDone = hasRegisteredFonts
+        hasRegisteredFonts = true
+        registrationLock.unlock()
+        guard !alreadyDone else { return }
+        Self.registerAllFontsInBundle()
+    }
+
+    private func isFontAvailable(_ postScriptName: String) -> Bool {
+        if let cached = fontAvailabilityCache[postScriptName] {
+            return cached
+        }
+        let ok = UIFont(name: postScriptName, size: 16) != nil
+        fontAvailabilityCache[postScriptName] = ok
+        return ok
     }
 
     /// Calcula o tamanho da fonte a partir do parâmetro Domínio (-5 a +5).
@@ -129,7 +165,7 @@ final class FontRegistrationManager {
 
         // Fontes ilustradas (CatsFont e SnowtopCaps) não recebem extraStroke artificial para preservar o desenho.
         if felineContext {
-            let catsFont = UIFont(name: "CatsFont-Regular", size: size) != nil
+            let catsFont = isFontAvailable("CatsFont-Regular")
                 ? Font.custom("CatsFont-Regular", fixedSize: size)
                 : .system(size: size, weight: swiftUIWeight, design: .rounded)
             return ResolvedTypography(
@@ -156,7 +192,7 @@ final class FontRegistrationManager {
         }()
 
         if useSnowtopCaps {
-            let snowtopCaps = UIFont(name: "SnowtopCaps", size: size) != nil
+            let snowtopCaps = isFontAvailable("SnowtopCaps")
                 ? Font.custom("SnowtopCaps", fixedSize: size)
                 : .system(size: size, weight: swiftUIWeight, design: .rounded)
             return ResolvedTypography(
@@ -175,7 +211,7 @@ final class FontRegistrationManager {
             let isBold = clampedDominio >= 2
             let psName = isBold ? "TimesNewRomanPS-BoldMT" : "TimesNewRomanPSMT"
             let extraStroke = extraStrokeForTwoWeightFont(dominio: clampedDominio, fontSize: size)
-            let chosenFont: Font = UIFont(name: psName, size: size) != nil
+            let chosenFont: Font = isFontAvailable(psName)
                 ? .custom(psName, fixedSize: size)
                 : .system(size: size, weight: swiftUIWeight, design: .serif)
 
@@ -194,7 +230,7 @@ final class FontRegistrationManager {
         if clampedTom == -3 || clampedTom == -2 {
             let serrifPS = serrifPostScriptName(forDominio: clampedDominio)
             let extraStroke: CGFloat = clampedDominio == 5 ? max(0.8, size * 0.024) : 0.0
-            let chosenFont: Font = UIFont(name: serrifPS, size: size) != nil
+            let chosenFont: Font = isFontAvailable(serrifPS)
                 ? .custom(serrifPS, fixedSize: size)
                 : .system(size: size, weight: swiftUIWeight, design: .serif)
 
@@ -214,7 +250,7 @@ final class FontRegistrationManager {
             let isBold = clampedDominio >= 2
             let psName = isBold ? "ComicSansMS-Bold" : "ComicSansMS"
             let extraStroke = extraStrokeForTwoWeightFont(dominio: clampedDominio, fontSize: size)
-            let chosenFont: Font = UIFont(name: psName, size: size) != nil
+            let chosenFont: Font = isFontAvailable(psName)
                 ? .custom(psName, fixedSize: size)
                 : .system(size: size, weight: swiftUIWeight, design: .rounded)
 
