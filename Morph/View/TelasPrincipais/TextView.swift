@@ -35,8 +35,27 @@ struct TextView: View {
     @State private var cachedLayoutKey: Int = 0
     @State private var tarefaInterpretacao: Task<Void, Never>?
     @State private var activeSavedFileID: UUID?
-    @State private var savedTextSnapshot: String?
+    @State private var savedStateFingerprint: SaveStateFingerprint?
+    @State private var frozenPlansContext: FrozenPlansContext?
+    @State private var hasLoadedInitialFile: Bool = false
     @State private var saveAlertMessage: String?
+
+    private struct SaveStateFingerprint: Equatable {
+        let texto: String
+        let hasInterpretation: Bool
+        let phraseSeed: Int
+        let filtros: Filtros
+        let loteIDs: [UUID]
+        let layoutKey: Int
+    }
+
+    private struct FrozenPlansContext {
+        let trimmedText: String
+        let filtros: Filtros
+        let phraseSeed: Int
+        let loteIDs: [UUID]
+        let plans: [WordAnimationPlan]
+    }
 
     private var trimmedText: String {
         texto.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -44,8 +63,17 @@ struct TextView: View {
 
     private var hasText: Bool { !trimmedText.isEmpty }
 
+    private var hasRestoredFrozenPlansForCurrentText: Bool {
+        guard let ctx = frozenPlansContext else { return false }
+        return ctx.trimmedText == trimmedText
+            && ctx.filtros == filtros
+            && ctx.phraseSeed == phraseSeed
+            && ctx.loteIDs == interpretador.lote.map(\.id)
+            && !ctx.plans.isEmpty
+    }
+
     private var isShowingEditor: Bool {
-        isEditingText || interpretador.lote.isEmpty || !hasText
+        isEditingText || !hasInterpretedCurrentText || !hasText
     }
 
     private var isVirtualKeyboardVisible: Bool {
@@ -53,19 +81,36 @@ struct TextView: View {
     }
 
     private var hasInterpretedCurrentText: Bool {
-        !interpretador.lote.isEmpty && interpretador.textoDoLote == trimmedText
+        (!interpretador.lote.isEmpty && interpretador.textoDoLote == trimmedText)
+            || hasRestoredFrozenPlansForCurrentText
+    }
+
+    private var currentSaveStateFingerprint: SaveStateFingerprint {
+        let interpreted = hasInterpretedCurrentText
+        return SaveStateFingerprint(
+            texto: texto,
+            hasInterpretation: interpreted,
+            phraseSeed: interpreted ? phraseSeed : 0,
+            filtros: interpreted ? filtros : Filtros(),
+            loteIDs: interpreted ? interpretador.lote.map(\.id) : [],
+            layoutKey: interpreted ? cachedLayoutKey : 0
+        )
     }
 
     private var activeScores: ParameterScores {
         interpretador.parameterScores(filtros: filtros)
     }
 
-    private var wordTokens: [String] {
-        let split = texto
+    private static func tokens(from text: String) -> [String] {
+        let split = text
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
             .filter { !$0.isEmpty }
         return split.isEmpty ? ["Morph"] : split
+    }
+
+    private var wordTokens: [String] {
+        Self.tokens(from: texto)
     }
 
     var body: some View {
@@ -82,7 +127,7 @@ struct TextView: View {
                     onHome: sairParaInicio,
                     onSettings: abrirConfiguracoes,
                     onSave: salvarArquivo,
-                    isSaved: activeSavedFileID != nil && savedTextSnapshot == texto,
+                    isSaved: activeSavedFileID != nil && savedStateFingerprint == currentSaveStateFingerprint,
                     onTapEmptySpace: { dispensarTecladoComProtecaoDeAudio() }
                 )
                 .zIndex(1)
@@ -311,10 +356,34 @@ struct TextView: View {
             return
         }
 
+        let interpretation: SavedInterpretationState?
+        if hasInterpretedCurrentText {
+            if cachedWordPlans.count != wordTokens.count {
+                recomputarScoresPorPalavra()
+            }
+            let plansToFreeze = activeStagePlans
+            interpretation = SavedInterpretationState(
+                interpretedText: trimmedText,
+                phraseSeed: phraseSeed,
+                modo: interpretador.lote.isEmpty ? modo : interpretador.modoDoLote,
+                estrutura: interpretador.lote.isEmpty ? estrutura : interpretador.estruturaNoLote,
+                comEvidencia: interpretador.lote.isEmpty ? comEvidencia : interpretador.evidenciaNoLote,
+                deterministico: interpretador.lote.isEmpty ? deterministico : interpretador.deterministicoNoLote,
+                provedor: interpretador.lote.isEmpty ? interpretador.provedor : interpretador.provedorDoLote,
+                modelo: interpretador.lote.isEmpty ? interpretador.modeloAtual : interpretador.modeloDoLote,
+                filtros: filtros,
+                lote: interpretador.lote,
+                frozenPlans: plansToFreeze.map(SavedWordPlan.init(plan:))
+            )
+        } else {
+            interpretation = nil
+        }
+
+        let document = SavedMorphDocument(text: texto, interpretation: interpretation)
         do {
-            let file = try savedFilesStore.save(texto, updating: activeSavedFileID)
+            let file = try savedFilesStore.save(document, updating: activeSavedFileID)
             activeSavedFileID = file.id
-            savedTextSnapshot = texto
+            savedStateFingerprint = currentSaveStateFingerprint
             saveAlertMessage = "\(file.name) salvo."
         } catch {
             saveAlertMessage = "Não foi possível salvar o arquivo: \(error.localizedDescription)"
@@ -322,10 +391,61 @@ struct TextView: View {
     }
 
     private func carregarArquivoSeNecessario() {
-        guard let activeSavedFileID else { return }
+        guard !hasLoadedInitialFile, let activeSavedFileID else { return }
+        hasLoadedInitialFile = true
+
         do {
-            texto = try savedFilesStore.content(for: activeSavedFileID)
-            savedTextSnapshot = texto
+            let document = try savedFilesStore.document(for: activeSavedFileID)
+            texto = document.text
+
+            let loadedTrimmed = document.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let saved = document.interpretation,
+               saved.interpretedText == loadedTrimmed,
+               (!saved.lote.isEmpty || !saved.frozenPlans.isEmpty) {
+                modo = saved.modo
+                estrutura = saved.estrutura
+                comEvidencia = saved.comEvidencia
+                deterministico = saved.deterministico
+                filtros = saved.filtros
+                phraseSeed = saved.phraseSeed
+
+                if !saved.lote.isEmpty {
+                    interpretador.restaurarLote(
+                        lote: saved.lote,
+                        textoDoLote: saved.interpretedText,
+                        modo: saved.modo,
+                        estrutura: saved.estrutura,
+                        comEvidencia: saved.comEvidencia,
+                        deterministico: saved.deterministico,
+                        provedor: saved.provedor,
+                        modelo: saved.modelo
+                    )
+                }
+
+                let tokens = Self.tokens(from: document.text)
+                let rebuilt = saved.frozenPlans.map { $0.toWordAnimationPlan() }
+                if rebuilt.count == tokens.count && zip(rebuilt, tokens).allSatisfy({ $0.word == $1 }) {
+                    frozenPlansContext = FrozenPlansContext(
+                        trimmedText: loadedTrimmed,
+                        filtros: saved.filtros,
+                        phraseSeed: saved.phraseSeed,
+                        loteIDs: saved.lote.map(\.id),
+                        plans: rebuilt
+                    )
+                    aplicarPlanos(rebuilt)
+                } else {
+                    frozenPlansContext = nil
+                    recomputarScoresPorPalavra()
+                }
+
+                stageReferenceDate = .now
+                isEditingText = !hasInterpretedCurrentText
+            } else {
+                frozenPlansContext = nil
+                isEditingText = true
+            }
+
+            savedStateFingerprint = currentSaveStateFingerprint
         } catch {
             saveAlertMessage = "Não foi possível abrir o arquivo: \(error.localizedDescription)"
         }
@@ -395,7 +515,19 @@ struct TextView: View {
         )
     }
 
+    private func aplicarPlanos(_ plans: [WordAnimationPlan]) {
+        cachedWordScores = plans.map(\.scores)
+        cachedWordPlans = plans
+        cachedWordSpacings = MorphWordsCanvasView.computeWordSpacings(plans: plans)
+        cachedLayoutKey = MorphWordsCanvasView.computeLayoutKey(plans: plans)
+    }
+
     private func recomputarScoresPorPalavra() {
+        if hasRestoredFrozenPlansForCurrentText, let ctx = frozenPlansContext {
+            aplicarPlanos(ctx.plans)
+            return
+        }
+        frozenPlansContext = nil
         let tokens = wordTokens
         let scores = interpretador.wordParameterScores(tokens: tokens, filtros: filtros)
         let plans = WordEffectResolver.resolvePhrase(
@@ -403,10 +535,7 @@ struct TextView: View {
             scoresPerWord: scores,
             phraseSeed: phraseSeed
         )
-        cachedWordScores = scores
-        cachedWordPlans = plans
-        cachedWordSpacings = MorphWordsCanvasView.computeWordSpacings(plans: plans)
-        cachedLayoutKey = MorphWordsCanvasView.computeLayoutKey(plans: plans)
+        aplicarPlanos(plans)
     }
 
     private func selecionarExemplo(_ novoTexto: String) {
@@ -434,6 +563,7 @@ struct TextView: View {
             await MainActor.run {
                 if !interpretador.lote.isEmpty && !isDismissingScreen {
                     // Opção A: gera novo seed 1x por interpretação concluída e congela os planos fora dos 60fps.
+                    frozenPlansContext = nil
                     phraseSeed = Int.random(in: 1...Int.max)
                     recomputarScoresPorPalavra()
                     stageReferenceDate = .now

@@ -3,7 +3,7 @@ import Observation
 import FoundationModels
 
 /// Filtros aplicados na exibição (não exigem rodar o modelo de novo).
-struct Filtros {
+nonisolated struct Filtros: Codable, Equatable, Sendable {
     var zerarContradicoes = true     // evidência 'nenhuma' com nível ≠ 0
     var zerarNaoLiterais = false     // citação que não aparece literalmente no texto
     var limiar = 0                   // ignora |nível| menor que este valor
@@ -11,7 +11,7 @@ struct Filtros {
 
 /// Trecho contínuo do texto ao qual um parâmetro se aplica, com nível próprio
 /// e núcleos (pontos de maior intensidade) medidos em offsets UTF-16.
-struct ParteIntervalo: Identifiable, Hashable, Sendable {
+nonisolated struct ParteIntervalo: Identifiable, Hashable, Codable, Sendable {
     let inicioUTF16: Int
     let fimUTF16: Int
     let nivel: Int
@@ -23,7 +23,7 @@ struct ParteIntervalo: Identifiable, Hashable, Sendable {
     var id: String { "\(inicioUTF16)-\(fimUTF16)-\(nivel)" }
 }
 
-struct ResultadoParametro {
+nonisolated struct ResultadoParametro: Codable, Equatable, Sendable {
     let nivel: Int               // -5...+5 (bipolar) ou 0...+5 (unipolar), nível dominante
     let evidencia: String?       // nil no modo "só números"
     let contradicao: Bool        // nível ≠ 0, mas evidência 'nenhuma'
@@ -41,8 +41,8 @@ struct ResultadoParametro {
 }
 
 /// Uma chamada individual ao modelo dentro de uma execução.
-struct ChamadaExecucao: Identifiable {
-    let id = UUID()
+nonisolated struct ChamadaExecucao: Identifiable, Codable, Equatable, Sendable {
+    var id = UUID()
     let rotulo: String
     let segundos: Double
     let caracteresPrompt: Int
@@ -64,8 +64,8 @@ struct FalhaConfiguracao: Identifiable {
     let mensagem: String
 }
 
-struct Execucao: Identifiable {
-    let id = UUID()
+nonisolated struct Execucao: Identifiable, Codable, Equatable, Sendable {
+    var id = UUID()
     let numero: Int
     let texto: String
     let modo: ModoChamadas

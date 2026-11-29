@@ -11,6 +11,7 @@ import SwiftUI
         MorphRendererSelfCheck.runSelfCheck()
         SineTonePlayer.runSelfCheck()
         MorphVirtualKeyboardView.verifyKeyboardMathOnce()
+        SavedFilesStore.runSelfCheck()
         #endif
     }
 

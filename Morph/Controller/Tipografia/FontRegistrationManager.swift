@@ -278,6 +278,62 @@ final class FontRegistrationManager {
         )
     }
 
+    /// Reconstrói uma tipografia salva exatamente como foi congelada no documento.
+    func rebuildTypography(
+        familyName: String,
+        fontSize: CGFloat,
+        dominioScore: Int,
+        extraStrokeWidth: CGFloat,
+        whisperOpacityMultiplier: Double,
+        isDecorativeSingleWeight: Bool
+    ) -> ResolvedTypography {
+        registerAllBundledFonts()
+
+        let clampedDominio = max(-5, min(5, dominioScore))
+        let swiftUIWeight = swiftUIFontWeight(forDominio: clampedDominio)
+        let weightName = weightDescription(forDominio: clampedDominio)
+
+        let chosenFont: Font = {
+            switch familyName {
+            case "Cats Font":
+                return isFontAvailable("CatsFont-Regular")
+                    ? .custom("CatsFont-Regular", fixedSize: fontSize)
+                    : .system(size: fontSize, weight: swiftUIWeight, design: .rounded)
+            case "Snowtop Caps":
+                return isFontAvailable("SnowtopCaps")
+                    ? .custom("SnowtopCaps", fixedSize: fontSize)
+                    : .system(size: fontSize, weight: swiftUIWeight, design: .rounded)
+            case "Times New Roman":
+                let psName = clampedDominio >= 2 ? "TimesNewRomanPS-BoldMT" : "TimesNewRomanPSMT"
+                return isFontAvailable(psName)
+                    ? .custom(psName, fixedSize: fontSize)
+                    : .system(size: fontSize, weight: swiftUIWeight, design: .serif)
+            case "Serif":
+                let psName = serrifPostScriptName(forDominio: clampedDominio)
+                return isFontAvailable(psName)
+                    ? .custom(psName, fixedSize: fontSize)
+                    : .system(size: fontSize, weight: swiftUIWeight, design: .serif)
+            case "Comic Sans":
+                let psName = clampedDominio >= 2 ? "ComicSansMS-Bold" : "ComicSansMS"
+                return isFontAvailable(psName)
+                    ? .custom(psName, fixedSize: fontSize)
+                    : .system(size: fontSize, weight: swiftUIWeight, design: .rounded)
+            default:
+                return .system(size: fontSize, weight: swiftUIWeight, design: .monospaced)
+            }
+        }()
+
+        return ResolvedTypography(
+            font: chosenFont,
+            fontSize: fontSize,
+            familyName: familyName,
+            weightLabel: weightName,
+            extraStrokeWidth: extraStrokeWidth,
+            whisperOpacityMultiplier: whisperOpacityMultiplier,
+            isDecorativeSingleWeight: isDecorativeSingleWeight
+        )
+    }
+
     private func serrifPostScriptName(forDominio dominio: Int) -> String {
         switch dominio {
         case -5, -4:

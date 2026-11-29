@@ -34,7 +34,7 @@ enum Escala: String {
     case unipolar
 }
 
-enum VarianteCompacta: String, CaseIterable {
+nonisolated enum VarianteCompacta: String, CaseIterable, Codable, Sendable {
     case comExemplos
     case comExemplosMinimos
     case semExemplos
@@ -48,13 +48,14 @@ enum VarianteCompacta: String, CaseIterable {
     }
 }
 
-enum ModoChamadas: String, CaseIterable, Identifiable {
+nonisolated enum ModoChamadas: String, CaseIterable, Identifiable, Codable, Sendable {
     case umaChamada = "1 chamada (todos os parâmetros)"
     case porGrupo = "3 chamadas (por grupo)"
     case porParametro = "15 chamadas (por parâmetro)"
 
     var id: String { rawValue }
 
+    @MainActor
     var quantidadeDeChamadas: Int {
         switch self {
         case .umaChamada: return 1
@@ -74,7 +75,7 @@ enum ModoChamadas: String, CaseIterable, Identifiable {
 
 /// Estrutura da resposta do modelo: um nível por parâmetro (legado)
 /// ou partes do texto por parâmetro, cada parte com nível e núcleos.
-enum EstruturaResposta: String, CaseIterable, Identifiable, Hashable {
+nonisolated enum EstruturaResposta: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
     case niveis = "Nível por parâmetro"
     case partes = "Partes por parâmetro"
 
