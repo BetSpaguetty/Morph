@@ -107,6 +107,7 @@ struct MorphFlowLayout: Layout {
     var wordSpacings: [CGFloat] = []
     var layoutKey: Int = 0
     var centersRows: Bool = true
+    var centersVertically: Bool = true
 
     struct Cache {
         var maxWidth: CGFloat = -1
@@ -141,7 +142,9 @@ struct MorphFlowLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         ensureCache(maxWidth: bounds.width, subviews: subviews, cache: &cache)
-        var currentY = bounds.minY + max(0, (bounds.height - cache.totalHeight) / 2.0)
+        var currentY = bounds.minY + (centersVertically
+            ? max(0, (bounds.height - cache.totalHeight) / 2.0)
+            : 0)
 
         for row in cache.rows {
             var currentX = bounds.minX + (centersRows

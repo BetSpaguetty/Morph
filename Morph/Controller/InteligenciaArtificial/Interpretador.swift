@@ -61,6 +61,7 @@ final class Interpretador {
 
     var orcamento = OrcamentoChamadas()
     private(set) var estabilizador = Estabilizador()
+    private(set) var ultimaExecucaoAoVivo: Execucao?
     var limiaresEstabilizacao = LimiaresEstabilizacao()
     private var orcamentoEmUso: OrcamentoChamadas?
     private var prioridadeEmUso: PrioridadeChamada = .diagnostico
@@ -238,7 +239,8 @@ final class Interpretador {
 
     @discardableResult
     func aplicarAoVivo(_ execucao: Execucao, snapshot: SnapshotTexto) -> ResultadoAplicacao {
-        estabilizador.aplicar(execucao, snapshot: snapshot, ignorarModo: true)
+        ultimaExecucaoAoVivo = execucao
+        return estabilizador.aplicar(execucao, snapshot: snapshot, ignorarModo: true)
     }
 
     var leiturasEstabilizadas: Int { estabilizador.leituras }
@@ -254,6 +256,7 @@ final class Interpretador {
     }
 
     func reiniciarEstabilizacao() {
+        ultimaExecucaoAoVivo = nil
         estabilizador.reiniciar()
     }
 
@@ -1195,12 +1198,18 @@ final class Interpretador {
     }
 
     func wordParameterScores(tokens: [String], filtros: Filtros) -> [ParameterScores] {
+        wordParameterScores(from: lote, tokens: tokens, filtros: filtros)
+    }
+
+    private func wordParameterScores(from executions: [Execucao],
+                                     tokens: [String],
+                                     filtros: Filtros) -> [ParameterScores] {
         guard !tokens.isEmpty else { return [] }
-        guard !lote.isEmpty else {
+        guard !executions.isEmpty else {
             return Array(repeating: ParameterScores(), count: tokens.count)
         }
 
-        let textoBase = lote.last?.texto ?? ""
+        let textoBase = executions.last?.texto ?? ""
         let faixas = Self.faixasDosTokens(tokens: tokens, em: textoBase)
         let flatParts = Self.achatarTokens(tokens)
         var somasPorPalavra = Array(
@@ -1208,7 +1217,7 @@ final class Interpretador {
             count: tokens.count
         )
 
-        for exec in lote {
+        for exec in executions {
             for param in MorphParameter.allCases {
                 guard let res = exec.resultados[param.catalogoId] else { continue }
 
@@ -1280,7 +1289,7 @@ final class Interpretador {
             }
         }
 
-        let divisor = Double(lote.count)
+        let divisor = Double(executions.count)
         return somasPorPalavra.map { mapa in
             var scores = ParameterScores()
             for param in MorphParameter.allCases {
@@ -1335,6 +1344,25 @@ final class Interpretador {
             }
             return scores
         }
+    }
+
+    /// Scores por palavra a partir apenas da última execução bruta ao vivo.
+    /// Usado no modo de teste para comparar com o caminho estabilizado.
+    func rawLiveWordParameterScores(tokens: [String],
+                                    filtros: Filtros) -> [ParameterScores]? {
+        guard let execucao = ultimaExecucaoAoVivo,
+              execucao.texto == estabilizador.textoAtual else { return nil }
+        guard !tokens.isEmpty else { return [] }
+        guard !Self.faixasDosTokens(tokens: tokens, em: execucao.texto).isEmpty else {
+            return nil
+        }
+        return wordParameterScores(from: [execucao], tokens: tokens, filtros: filtros)
+    }
+
+    /// Contagem de parâmetros com partes na última execução bruta, para diagnóstico.
+    func rawActiveParameterCount() -> Int {
+        guard let execucao = ultimaExecucaoAoVivo else { return 0 }
+        return execucao.resultados.values.filter { !$0.partes.isEmpty }.count
     }
 
     private static func faixasDosTokens(tokens: [String], em texto: String) -> [Range<Int>] {

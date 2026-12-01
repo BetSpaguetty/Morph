@@ -27,31 +27,71 @@ struct MorphEditorDocument: Equatable, Sendable {
         let offset: Int
     }
 
-    /// Palavra ativa a partir do offset UTF-16 do caret. O caret só fica dentro
-    /// do parágrafo atual; em linhas vazias não há palavra ativa.
-    func activeWord(at caret: Int) -> ActiveWord? {
-        guard !words.isEmpty else { return nil }
-        let clamped = max(0, min(caret, textLength))
-        let paragraph = paragraphs[paragraphIndex(at: clamped)]
-        guard !paragraph.words.isEmpty else { return nil }
+    struct CaretInsertion: Equatable, Sendable {
+        let paragraphIndex: Int
+        let wordInsertionIndex: Int
+        let caret: Int
+    }
 
-        if let word = paragraph.words.first(where: {
+    enum CaretState: Equatable, Sendable {
+        case editing(ActiveWord)
+        case insertion(CaretInsertion)
+
+        var activeWord: ActiveWord? {
+            if case .editing(let activeWord) = self { return activeWord }
+            return nil
+        }
+
+        var insertion: CaretInsertion? {
+            if case .insertion(let insertion) = self { return insertion }
+            return nil
+        }
+    }
+
+    private static let terminalPunctuation = Set<Character>([".", "!", "?", "…"])
+
+    /// Decide se o caret está a editar uma palavra ou a inserir texto num espaço.
+    /// Espaços e pontuação final desprendem o caret da palavra anterior.
+    func caretState(at caret: Int) -> CaretState {
+        let clamped = max(0, min(caret, textLength))
+        let paragraphIndex = self.paragraphIndex(at: clamped)
+        let paragraph = paragraphs[paragraphIndex]
+
+        guard !paragraph.words.isEmpty else {
+            return .insertion(CaretInsertion(paragraphIndex: paragraphIndex,
+                                             wordInsertionIndex: 0,
+                                             caret: clamped))
+        }
+
+        if let index = paragraph.words.firstIndex(where: {
             $0.range.lowerBound <= clamped && clamped <= $0.range.upperBound
         }) {
+            let word = paragraph.words[index]
+            let isAtEnd = clamped == word.range.upperBound
+            let endsSentence = word.text.last.map { Self.terminalPunctuation.contains($0) } ?? false
+
+            if isAtEnd && endsSentence {
+                return .insertion(CaretInsertion(paragraphIndex: paragraphIndex,
+                                                 wordInsertionIndex: index + 1,
+                                                 caret: clamped))
+            }
+
             let offset = max(0, min(clamped - word.range.lowerBound,
                                    word.text.utf16.count))
-            return ActiveWord(word: word, offset: offset)
+            return .editing(ActiveWord(word: word, offset: offset))
         }
 
-        if let previous = paragraph.words.last(where: { $0.range.upperBound <= clamped }) {
-            return ActiveWord(word: previous, offset: previous.text.utf16.count)
+        let insertionIndex = paragraph.words.reduce(0) { partial, word in
+            partial + (word.range.upperBound <= clamped ? 1 : 0)
         }
+        return .insertion(CaretInsertion(paragraphIndex: paragraphIndex,
+                                         wordInsertionIndex: insertionIndex,
+                                         caret: clamped))
+    }
 
-        if let next = paragraph.words.first(where: { $0.range.lowerBound >= clamped }) {
-            return ActiveWord(word: next, offset: 0)
-        }
-
-        return nil
+    /// Compatibilidade: devolve apenas quando o caret está dentro de uma palavra.
+    func activeWord(at caret: Int) -> ActiveWord? {
+        caretState(at: caret).activeWord
     }
 
     /// Índice do parágrafo onde o caret está, usado para desenhar o caret

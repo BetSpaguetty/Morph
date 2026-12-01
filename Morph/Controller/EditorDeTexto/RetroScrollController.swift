@@ -36,7 +36,7 @@ final class RetroScrollController {
     }
 
     func focusEditor() {
-        textView?.becomeFirstResponder()
+        _ = textView?.becomeFirstResponder()
     }
 
     func scrollToProgress(_ progress: CGFloat) {

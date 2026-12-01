@@ -11,6 +11,7 @@ struct TextView: View {
     @State private var scrollController = RetroScrollController()
     @State private var texto: String = ""
     @AppStorage("morph.liveModeEnabled") private var liveModeEnabled = false
+    @AppStorage("morph.liveUseRawReading") private var liveUseRawReading = false
     @State private var modo: ModoChamadas = .umaChamada
     @State private var estrutura: EstruturaResposta = .partes
     @State private var comEvidencia: Bool = true
@@ -61,16 +62,16 @@ struct TextView: View {
         MorphEditorTokenizer.tokenize(texto)
     }
 
-    private var activeEditorWord: MorphEditorDocument.ActiveWord? {
+    private var editorCaretState: MorphEditorDocument.CaretState? {
         guard isShowingHybrid, scrollController.isFocused else { return nil }
-        return editorDocument.activeWord(at: scrollController.caretUTF16Offset)
+        return editorDocument.caretState(at: scrollController.caretUTF16Offset)
+    }
+
+    private var activeEditorWord: MorphEditorDocument.ActiveWord? {
+        editorCaretState?.activeWord
     }
 
     private var activeEditorWordID: Int? { activeEditorWord?.word.id }
-
-    private var activeEditorParagraphIndex: Int {
-        editorDocument.paragraphIndex(at: scrollController.caretUTF16Offset)
-    }
 
     private var hasInterpretedCurrentText: Bool {
         !interpretador.lote.isEmpty && interpretador.textoDoLote == trimmedText
@@ -201,6 +202,12 @@ struct TextView: View {
         .onChange(of: motor.ultimaLeitura?.id) { _, _ in
             recomputarScoresPorPalavra()
         }
+        .onChange(of: interpretador.ultimaExecucaoAoVivo?.id) { _, _ in
+            recomputarScoresPorPalavra()
+        }
+        .onChange(of: liveUseRawReading) { _, _ in
+            recomputarScoresPorPalavra()
+        }
         .onChange(of: activeEditorWordID) { old, new in
             if let old, old != new {
                 revealDates[old] = Date()
@@ -241,21 +248,17 @@ struct TextView: View {
                 let spacings = cachedWordSpacings.count == plans.count
                     ? cachedWordSpacings
                     : MorphWordsCanvasView.computeWordSpacings(plans: plans)
-                let activeWord = scrollController.isFocused
-                    ? document.activeWord(at: scrollController.caretUTF16Offset)
+                let caretState = scrollController.isFocused
+                    ? document.caretState(at: scrollController.caretUTF16Offset)
                     : nil
-                let activeParagraphIndex = document.paragraphIndex(at: scrollController.caretUTF16Offset)
 
-                MorphEditableScrollContainer(
-                    viewportSize: geo.size,
-                    activeWordID: activeWord?.word.wordIndex
-                ) {
+                MorphEditableScrollContainer(viewportSize: geo.size) {
                     MorphEditableWordsView(
                         document: document,
                         plans: plans,
                         wordSpacings: spacings,
-                        activeWord: activeWord,
-                        activeParagraphIndex: activeParagraphIndex,
+                        activeWord: caretState?.activeWord,
+                        insertion: caretState?.insertion,
                         isFocused: scrollController.isFocused,
                         revealDates: revealDates,
                         stageReferenceDate: stageReferenceDate,
@@ -442,7 +445,13 @@ struct TextView: View {
         let tokens = wordTokens
         let scores: [ParameterScores]
         if liveModeEnabled {
-            scores = interpretador.liveWordParameterScores(tokens: tokens, filtros: filtros)
+            if liveUseRawReading,
+               let raw = interpretador.rawLiveWordParameterScores(tokens: tokens,
+                                                                  filtros: filtros) {
+                scores = raw
+            } else {
+                scores = interpretador.liveWordParameterScores(tokens: tokens, filtros: filtros)
+            }
         } else {
             scores = interpretador.wordParameterScores(tokens: tokens, filtros: filtros)
         }
@@ -478,7 +487,11 @@ struct TextView: View {
 
     private func ativarPalavra(_ word: MorphEditorWord) {
         suppressKeyboardTrigger = false
-        scrollController.setCaret(utf16Offset: word.range.upperBound, focus: true)
+        let terminal = word.text.last.map { ".!?…".contains($0) } ?? false
+        let caret = terminal
+            ? max(word.range.lowerBound, word.range.upperBound - 1)
+            : word.range.upperBound
+        scrollController.setCaret(utf16Offset: caret, focus: true)
     }
 
     private func iniciarModoAoVivoSeNecessario() {

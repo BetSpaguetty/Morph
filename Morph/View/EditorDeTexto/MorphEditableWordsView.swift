@@ -7,7 +7,7 @@ struct MorphEditableWordsView: View {
     let plans: [WordAnimationPlan]
     let wordSpacings: [CGFloat]
     let activeWord: MorphEditorDocument.ActiveWord?
-    let activeParagraphIndex: Int
+    let insertion: MorphEditorDocument.CaretInsertion?
     let isFocused: Bool
     let revealDates: [Int: Date]
     let stageReferenceDate: Date
@@ -25,24 +25,42 @@ struct MorphEditableWordsView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private enum Slot: Identifiable {
+        case word(MorphEditorWord)
+        case insertion(paragraphIndex: Int)
+
+        var id: String {
+            switch self {
+            case .word(let word): return "w\(word.wordIndex)"
+            case .insertion(let paragraphIndex): return "i\(paragraphIndex)"
+            }
+        }
+    }
+
     @ViewBuilder
     private func paragraphView(_ paragraph: MorphEditorParagraph) -> some View {
-        if paragraph.words.isEmpty {
-            emptyParagraphView(paragraph)
-        } else {
-            let paragraphPlans = plansForParagraph(paragraph)
-            let spacings = spacingsForParagraph(paragraph)
-            let key = layoutKey(paragraph: paragraph, plans: paragraphPlans)
+        let slots = slotsForParagraph(paragraph)
+        let paragraphPlans = plansForParagraph(paragraph)
+        let spacings = spacingsForSlots(slots, paragraph: paragraph)
+        let key = layoutKey(paragraph: paragraph, plans: paragraphPlans, slots: slots)
 
-            MorphFlowLayout(lineSpacing: 30, wordSpacings: spacings, layoutKey: key,
-                            centersRows: false) {
-                ForEach(paragraph.words) { word in
-                    wordView(word, paragraph: paragraph)
-                        .id(word.wordIndex)
-                        .morphEditorWordFrame(word.wordIndex)
-                }
+        MorphFlowLayout(lineSpacing: 30, wordSpacings: spacings, layoutKey: key,
+                        centersRows: false, centersVertically: false) {
+            ForEach(slots) { slot in
+                slotView(slot, paragraph: paragraph)
             }
-            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func slotView(_ slot: Slot, paragraph: MorphEditorParagraph) -> some View {
+        switch slot {
+        case .word(let word):
+            wordView(word, paragraph: paragraph)
+        case .insertion(let paragraphIndex):
+            InsertionCaretSlot(fontSize: insertionFontSize(paragraph: paragraph))
+                .id("insertion-\(paragraphIndex)")
         }
     }
 
@@ -56,6 +74,7 @@ struct MorphEditableWordsView: View {
                 showsCaret: isFocused,
                 maxAvailableWidth: maxAvailableWidth
             )
+            .morphEditorAnchorFrame()
         } else if let plan = plan(for: word) {
             MorphWordClockView(
                 plan: plan,
@@ -78,16 +97,13 @@ struct MorphEditableWordsView: View {
         }
     }
 
-    @ViewBuilder
-    private func emptyParagraphView(_ paragraph: MorphEditorParagraph) -> some View {
-        HStack(spacing: 0) {
-            if isFocused, activeWord == nil, activeParagraphIndex == paragraph.id {
-                BlinkingEditorCaret(fontSize: 34)
-            }
-            Spacer(minLength: 0)
+    private func slotsForParagraph(_ paragraph: MorphEditorParagraph) -> [Slot] {
+        var slots = paragraph.words.map { Slot.word($0) }
+        if let insertion, insertion.paragraphIndex == paragraph.id {
+            let index = min(max(insertion.wordInsertionIndex, 0), slots.count)
+            slots.insert(.insertion(paragraphIndex: paragraph.id), at: index)
         }
-        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-        .padding(.horizontal, 3)
+        return slots
     }
 
     private func plan(for word: MorphEditorWord) -> WordAnimationPlan? {
@@ -99,30 +115,53 @@ struct MorphEditableWordsView: View {
         paragraph.words.compactMap { plan(for: $0) }
     }
 
-    private func spacingsForParagraph(_ paragraph: MorphEditorParagraph) -> [CGFloat] {
-        guard let first = paragraph.words.first?.wordIndex,
-              let last = paragraph.words.last?.wordIndex,
-              first >= 0, last < wordSpacings.count else {
-            return paragraph.words.map { _ in 14 }
+    private func wordSpacing(for word: MorphEditorWord) -> CGFloat {
+        guard word.wordIndex >= 0, word.wordIndex < wordSpacings.count else { return 14 }
+        return wordSpacings[word.wordIndex]
+    }
+
+    private func spacingsForSlots(_ slots: [Slot], paragraph: MorphEditorParagraph) -> [CGFloat] {
+        slots.map { slot in
+            switch slot {
+            case .word(let word): return wordSpacing(for: word)
+            case .insertion: return 0
+            }
         }
-        let range = first...last
-        let slice = Array(wordSpacings[range])
-        return slice.count == paragraph.words.count ? slice : paragraph.words.map { _ in 14 }
+    }
+
+    private func insertionFontSize(paragraph: MorphEditorParagraph) -> CGFloat {
+        guard let insertion, insertion.paragraphIndex == paragraph.id else { return 34 }
+        let words = paragraph.words
+        if insertion.wordInsertionIndex > 0,
+           insertion.wordInsertionIndex - 1 < words.count,
+           let plan = plan(for: words[insertion.wordInsertionIndex - 1]) {
+            return plan.typography.fontSize
+        }
+        if insertion.wordInsertionIndex < words.count,
+           let plan = plan(for: words[insertion.wordInsertionIndex]) {
+            return plan.typography.fontSize
+        }
+        return 34
     }
 
     private func layoutKey(paragraph: MorphEditorParagraph,
-                           plans: [WordAnimationPlan]) -> Int {
+                           plans: [WordAnimationPlan],
+                           slots: [Slot]) -> Int {
         var key = MorphWordsCanvasView.computeLayoutKey(plans: plans)
         if let activeWord, paragraph.words.contains(where: { $0.id == activeWord.word.id }) {
             key = key &* 31
                 &+ MorphDeterministicHash.stableStringID(activeWord.word.text)
                 &+ activeWord.offset &* 7
         }
+        if let insertion, insertion.paragraphIndex == paragraph.id {
+            key = key &* 31 &+ insertion.wordInsertionIndex &* 13 &+ 17
+        }
+        key = key &* 31 &+ slots.count
         return key
     }
 }
 
-// MARK: - Slot Editável (mesma tipografia e caixa aproximada do plano)
+// MARK: - Slot Editável
 
 private struct ActiveWordSlotView: View {
     let text: String
@@ -159,16 +198,20 @@ private struct ActiveWordSlotView: View {
             .padding(.trailing, 3 + overhangH)
             .padding(.top, 2 + overhangTop)
             .padding(.bottom, 2 + overhangBottom)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(RetroTerminalStyle.ink.opacity(0.07))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(RetroTerminalStyle.ink.opacity(0.28),
-                            style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            )
         }
+    }
+}
+
+private struct InsertionCaretSlot: View {
+    let fontSize: CGFloat
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.55)) { context in
+            let visible = Int(context.date.timeIntervalSinceReferenceDate / 0.55) % 2 == 0
+            BlinkingEditorCaret(fontSize: fontSize, visible: visible)
+                .frame(width: 0, height: fontSize * 1.2, alignment: .leading)
+        }
+        .morphEditorAnchorFrame()
     }
 }
 
@@ -177,9 +220,13 @@ private struct BlinkingEditorCaret: View {
     var visible: Bool = true
 
     var body: some View {
-        RoundedRectangle(cornerRadius: max(1, fontSize * 0.035), style: .continuous)
-            .fill(RetroTerminalStyle.ink)
-            .frame(width: max(2, fontSize * 0.075), height: fontSize * 1.12)
+        let height = fontSize * 1.06
+        let width = height * (11.0 / 41.0)
+
+        Image("caret_morph")
+            .resizable()
+            .interpolation(.high)
+            .frame(width: width, height: height)
             .opacity(visible ? 1 : 0)
     }
 }
@@ -190,21 +237,23 @@ enum MorphEditorScrollSpace {
     static let content = "MorphEditorScrollContent"
 }
 
-struct MorphEditorWordFramesKey: PreferenceKey {
-    static var defaultValue: [Int: CGRect] = [:]
+struct MorphEditorAnchorFrameKey: PreferenceKey {
+    static var defaultValue: CGRect? = nil
 
-    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        if let next = nextValue() {
+            value = next
+        }
     }
 }
 
 extension View {
-    func morphEditorWordFrame(_ id: Int) -> some View {
+    func morphEditorAnchorFrame() -> some View {
         background(
             GeometryReader { proxy in
                 Color.clear.preference(
-                    key: MorphEditorWordFramesKey.self,
-                    value: [id: proxy.frame(in: .named(MorphEditorScrollSpace.content))]
+                    key: MorphEditorAnchorFrameKey.self,
+                    value: proxy.frame(in: .named(MorphEditorScrollSpace.content))
                 )
             }
         )
@@ -213,18 +262,16 @@ extension View {
 
 struct MorphEditableScrollContainer<Content: View>: View {
     let viewportSize: CGSize
-    let activeWordID: Int?
     let content: Content
 
     @State private var scrollOffset: CGFloat = 0
     @State private var dragStartOffset: CGFloat?
     @State private var contentHeight: CGFloat = 0
-    @State private var wordFrames: [Int: CGRect] = [:]
+    @State private var anchorFrame: CGRect?
     @State private var isDragging = false
 
-    init(viewportSize: CGSize, activeWordID: Int?, @ViewBuilder content: () -> Content) {
+    init(viewportSize: CGSize, @ViewBuilder content: () -> Content) {
         self.viewportSize = viewportSize
-        self.activeWordID = activeWordID
         self.content = content()
     }
 
@@ -251,14 +298,16 @@ struct MorphEditableScrollContainer<Content: View>: View {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                if abs(contentHeight - height) > 0.5 {
-                    contentHeight = height
-                    DispatchQueue.main.async { ensureActiveWordVisible() }
+                guard abs(contentHeight - height) > 0.5 else { return }
+                contentHeight = height
+                let newMax = max(0, height - viewportSize.height)
+                if scrollOffset > newMax {
+                    scrollOffset = newMax
                 }
             }
-            .onPreferenceChange(MorphEditorWordFramesKey.self) { frames in
-                wordFrames = frames
-                DispatchQueue.main.async { ensureActiveWordVisible() }
+            .onPreferenceChange(MorphEditorAnchorFrameKey.self) { frame in
+                anchorFrame = frame
+                DispatchQueue.main.async { handleAnchorFrame() }
             }
             .offset(y: -clampedOffset)
         }
@@ -281,27 +330,31 @@ struct MorphEditableScrollContainer<Content: View>: View {
                     dragStartOffset = nil
                 }
         )
-        .onChange(of: activeWordID) { _, _ in
-            DispatchQueue.main.async { ensureActiveWordVisible() }
-        }
         .onChange(of: viewportSize) { _, _ in
-            DispatchQueue.main.async { ensureActiveWordVisible() }
+            DispatchQueue.main.async { handleAnchorFrame() }
         }
     }
 
-    private func ensureActiveWordVisible() {
-        guard !isDragging, let id = activeWordID, let frame = wordFrames[id] else { return }
+    private func handleAnchorFrame() {
+        guard !isDragging, let frame = anchorFrame else { return }
+        let isVisible = frame.maxY >= scrollOffset - 4
+            && frame.minY <= scrollOffset + viewportSize.height + 4
+        guard !isVisible else { return }
+        scrollToReveal(frame)
+    }
+
+    private func scrollToReveal(_ frame: CGRect) {
         let maxScroll = max(0, contentHeight - viewportSize.height)
-        guard maxScroll > 0 else { scrollOffset = 0; return }
+        guard maxScroll > 0 else {
+            if scrollOffset != 0 { scrollOffset = 0 }
+            return
+        }
 
-        let padding: CGFloat = 28
-        let top = scrollOffset
-        let bottom = scrollOffset + viewportSize.height
+        let padding: CGFloat = 36
         var target = scrollOffset
-
-        if frame.maxY + padding > bottom {
+        if frame.maxY + padding > scrollOffset + viewportSize.height {
             target = frame.maxY + padding - viewportSize.height
-        } else if frame.minY - padding < top {
+        } else if frame.minY - padding < scrollOffset {
             target = frame.minY - padding
         }
 

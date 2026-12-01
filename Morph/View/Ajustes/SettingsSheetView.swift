@@ -13,6 +13,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
 struct SettingsSheetView: View {
     @AppStorage("morph.sineToneEnabled") private var sineToneEnabled = true
     @AppStorage("morph.liveModeEnabled") private var liveModeEnabled = false
+    @AppStorage("morph.liveUseRawReading") private var liveUseRawReading = false
     @Bindable var interpretador: Interpretador
     @Bindable var crtConfig: CRTBarrelConfig
     @Bindable var keyboardConfig: MorphKeyboardVisualConfig
@@ -296,11 +297,38 @@ struct SettingsSheetView: View {
                 Text("O modo ao vivo usa uma chamada por atualização (intervalo mínimo de ~4,5 s), respeitando a cota do provedor.")
                     .font(FontRegistrationManager.chicago(size: 11))
                     .foregroundStyle(.secondary)
+
+                Divider()
+
+                Toggle("Usar apenas a última leitura bruta (teste)", isOn: $liveUseRawReading)
+                    .font(FontRegistrationManager.chicago(size: 13))
+                    .disabled(!liveModeEnabled)
+
+                Text("No modo bruto, os efeitos vêm diretamente da última execução ao vivo, sem os filtros de confiança e média do estabilizador. Se não houver uma leitura bruta para o texto atual, o app usa o estabilizado como fallback.")
+                    .font(FontRegistrationManager.chicago(size: 11))
+                    .foregroundStyle(.secondary)
+
+                if liveModeEnabled {
+                    let estabilizado = interpretador.resumoEstabilizacao()
+                    Text("Bruto: \(interpretador.rawActiveParameterCount()) parâmetros · Estabilizado: \(estabilizado.parametrosAtivos) parâmetros")
+                        .font(FontRegistrationManager.chicago(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(leituraBrutaAtual
+                         ? "A leitura bruta corresponde ao texto atual."
+                         : "Sem leitura bruta para o texto atual; o modo bruto cai no estabilizado.")
+                        .font(FontRegistrationManager.chicago(size: 11))
+                        .foregroundStyle(leituraBrutaAtual ? Color.secondary : Color.orange)
+                }
             }
         } label: {
             Label("Modo ao vivo", systemImage: "waveform.path.ecg")
                 .font(FontRegistrationManager.chicago(size: 14))
         }
+    }
+
+    private var leituraBrutaAtual: Bool {
+        guard let execucao = interpretador.ultimaExecucaoAoVivo else { return false }
+        return execucao.texto == interpretador.textoEstabilizado
     }
 
     private var painelGemini: some View {
