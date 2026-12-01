@@ -172,9 +172,6 @@ private struct ActiveWordSlotView: View {
 
     private var typography: ResolvedTypography? { plan?.typography }
     private var fontSize: CGFloat { typography?.fontSize ?? 34 }
-    private var overhangH: CGFloat { plan?.horizontalVisualOverhang ?? 0 }
-    private var overhangTop: CGFloat { plan?.verticalVisualOverhang.top ?? 0 }
-    private var overhangBottom: CGFloat { plan?.verticalVisualOverhang.bottom ?? 0 }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.55)) { context in
@@ -194,10 +191,10 @@ private struct ActiveWordSlotView: View {
             .lineLimit(1)
             .fixedSize()
             .opacity(typography?.whisperOpacityMultiplier ?? 1)
-            .padding(.leading, 3 + overhangH)
-            .padding(.trailing, 3 + overhangH)
-            .padding(.top, 2 + overhangTop)
-            .padding(.bottom, 2 + overhangBottom)
+            // Padding fixo (sem overhang de efeitos): a palavra ativa é texto puro + caret,
+            // então reservar espaço de efeitos fazia a altura variar a cada tecla e tremer a linha.
+            .padding(.horizontal, 3)
+            .padding(.vertical, 2)
         }
     }
 }
@@ -349,17 +346,24 @@ struct MorphEditableScrollContainer<Content: View>: View {
         }
     }
 
+    /// Um salto real de linha move o centro da âncora em, no mínimo, o `lineSpacing` (30pt),
+    /// enquanto variações de fonte/nota causam deslocamentos bem menores. Assim o limiar alto
+    /// evita tratar micro-oscilações como quebra de linha.
+    private let lineChangeThreshold: CGFloat = 32
+    /// Zona morta para não animar o scroll em ajustes imperceptíveis.
+    private let scrollDeadband: CGFloat = 8
+
     private func handleAnchorFrame() {
         guard !isDragging, let frame = anchorFrame else { return }
         let midY = frame.midY
 
-        if let previousMidY = lastAnchorMidY, abs(midY - previousMidY) > 4 {
+        if let previousMidY = lastAnchorMidY, abs(midY - previousMidY) > lineChangeThreshold {
             lineCenterMidY = midY
         }
         lastAnchorMidY = midY
 
-        if let centerMidY = lineCenterMidY, abs(centerMidY - midY) <= 4 {
-            centerOnAnchor(midY: midY)
+        if let centerMidY = lineCenterMidY {
+            centerOnAnchor(midY: centerMidY)
         } else {
             revealAnchorIfNeeded(frame)
         }
@@ -374,7 +378,7 @@ struct MorphEditableScrollContainer<Content: View>: View {
 
         let target = midY - viewportSize.height * 0.5
         let clamped = min(maxScroll, max(0, target))
-        guard abs(clamped - scrollOffset) > 1 else { return }
+        guard abs(clamped - scrollOffset) > scrollDeadband else { return }
         withAnimation(.easeInOut(duration: 0.18)) {
             scrollOffset = clamped
         }
