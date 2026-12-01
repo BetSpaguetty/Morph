@@ -262,6 +262,7 @@ extension View {
 
 struct MorphEditableScrollContainer<Content: View>: View {
     let viewportSize: CGSize
+    let isKeyboardVisible: Bool
     let content: Content
 
     @State private var scrollOffset: CGFloat = 0
@@ -269,9 +270,14 @@ struct MorphEditableScrollContainer<Content: View>: View {
     @State private var contentHeight: CGFloat = 0
     @State private var anchorFrame: CGRect?
     @State private var isDragging = false
+    @State private var lastAnchorMidY: CGFloat?
+    @State private var lineCenterMidY: CGFloat?
 
-    init(viewportSize: CGSize, @ViewBuilder content: () -> Content) {
+    init(viewportSize: CGSize,
+         isKeyboardVisible: Bool,
+         @ViewBuilder content: () -> Content) {
         self.viewportSize = viewportSize
+        self.isKeyboardVisible = isKeyboardVisible
         self.content = content()
     }
 
@@ -290,7 +296,7 @@ struct MorphEditableScrollContainer<Content: View>: View {
                     .padding(.vertical, 24)
                     .frame(maxWidth: .infinity, minHeight: viewportSize.height * 0.45)
 
-                Spacer(minLength: 40)
+                Spacer(minLength: isKeyboardVisible ? max(40, viewportSize.height * 0.5) : 40)
             }
             .frame(minHeight: viewportSize.height)
             .fixedSize(horizontal: false, vertical: true)
@@ -304,8 +310,15 @@ struct MorphEditableScrollContainer<Content: View>: View {
                 if scrollOffset > newMax {
                     scrollOffset = newMax
                 }
+                DispatchQueue.main.async { handleAnchorFrame() }
             }
             .onPreferenceChange(MorphEditorAnchorFrameKey.self) { frame in
+                guard let frame else {
+                    anchorFrame = nil
+                    lastAnchorMidY = nil
+                    lineCenterMidY = nil
+                    return
+                }
                 anchorFrame = frame
                 DispatchQueue.main.async { handleAnchorFrame() }
             }
@@ -318,6 +331,7 @@ struct MorphEditableScrollContainer<Content: View>: View {
             DragGesture(minimumDistance: 10)
                 .onChanged { value in
                     isDragging = true
+                    lineCenterMidY = nil
                     guard maxScroll > 0 else { return }
                     if dragStartOffset == nil {
                         dragStartOffset = clampedOffset
@@ -337,13 +351,36 @@ struct MorphEditableScrollContainer<Content: View>: View {
 
     private func handleAnchorFrame() {
         guard !isDragging, let frame = anchorFrame else { return }
-        let isVisible = frame.maxY >= scrollOffset - 4
-            && frame.minY <= scrollOffset + viewportSize.height + 4
-        guard !isVisible else { return }
-        scrollToReveal(frame)
+        let midY = frame.midY
+
+        if let previousMidY = lastAnchorMidY, abs(midY - previousMidY) > 4 {
+            lineCenterMidY = midY
+        }
+        lastAnchorMidY = midY
+
+        if let centerMidY = lineCenterMidY, abs(centerMidY - midY) <= 4 {
+            centerOnAnchor(midY: midY)
+        } else {
+            revealAnchorIfNeeded(frame)
+        }
     }
 
-    private func scrollToReveal(_ frame: CGRect) {
+    private func centerOnAnchor(midY: CGFloat) {
+        let maxScroll = max(0, contentHeight - viewportSize.height)
+        guard maxScroll > 0 else {
+            if scrollOffset != 0 { scrollOffset = 0 }
+            return
+        }
+
+        let target = midY - viewportSize.height * 0.5
+        let clamped = min(maxScroll, max(0, target))
+        guard abs(clamped - scrollOffset) > 1 else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            scrollOffset = clamped
+        }
+    }
+
+    private func revealAnchorIfNeeded(_ frame: CGRect) {
         let maxScroll = max(0, contentHeight - viewportSize.height)
         guard maxScroll > 0 else {
             if scrollOffset != 0 { scrollOffset = 0 }

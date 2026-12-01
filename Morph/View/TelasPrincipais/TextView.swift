@@ -252,7 +252,10 @@ struct TextView: View {
                     ? document.caretState(at: scrollController.caretUTF16Offset)
                     : nil
 
-                MorphEditableScrollContainer(viewportSize: geo.size) {
+                MorphEditableScrollContainer(
+                    viewportSize: geo.size,
+                    isKeyboardVisible: isVirtualKeyboardVisible
+                ) {
                     MorphEditableWordsView(
                         document: document,
                         plans: plans,
