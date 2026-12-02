@@ -14,8 +14,6 @@ final class FontRegistrationManager {
 
     static let shared = FontRegistrationManager()
 
-    private let registrationLock = NSLock()
-    private nonisolated(unsafe) var hasRegisteredFonts = false
     private var fontAvailabilityCache: [String: Bool] = [:]
 
     private init() {
@@ -39,12 +37,10 @@ final class FontRegistrationManager {
 
     private nonisolated static func registerAllFontsInBundle() {
         bundleRegistrationLock.lock()
+        defer { bundleRegistrationLock.unlock() }
         if didRegisterBundleFonts {
-            bundleRegistrationLock.unlock()
             return
         }
-        didRegisterBundleFonts = true
-        bundleRegistrationLock.unlock()
 
         let extensions = ["ttf", "TTF", "otf", "OTF"]
         var urlsToRegister: [URL] = []
@@ -72,23 +68,22 @@ final class FontRegistrationManager {
             seenPaths.insert(url.path)
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
         }
+        // Marca como concluído só após registrar tudo para callers concorrentes não lerem fontes antes da hora.
+        didRegisterBundleFonts = true
     }
 
     func registerAllBundledFonts() {
-        registrationLock.lock()
-        let alreadyDone = hasRegisteredFonts
-        hasRegisteredFonts = true
-        registrationLock.unlock()
-        guard !alreadyDone else { return }
         Self.registerAllFontsInBundle()
     }
 
     private func isFontAvailable(_ postScriptName: String) -> Bool {
-        if let cached = fontAvailabilityCache[postScriptName] {
-            return cached
+        if fontAvailabilityCache[postScriptName] == true {
+            return true
         }
         let ok = UIFont(name: postScriptName, size: 16) != nil
-        fontAvailabilityCache[postScriptName] = ok
+        if ok {
+            fontAvailabilityCache[postScriptName] = true
+        }
         return ok
     }
 
