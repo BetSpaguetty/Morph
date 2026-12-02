@@ -28,6 +28,7 @@ struct SettingsSheetView: View {
     var onSelectExample: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
 
     @State private var abaSelecionada: SettingsTab = .teclado
     @State private var referencia: ConfiguracaoResultado?
@@ -142,6 +143,31 @@ struct SettingsSheetView: View {
                 Text("Toca enquanto o app estiver em primeiro plano. Desative aqui quando quiser silenciar.")
                     .font(FontRegistrationManager.chicago(size: 11))
                     .foregroundStyle(.secondary)
+
+                if let tonePlayer {
+                    Divider()
+                    let h = tonePlayer.health
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "Buffer I/O ativo: %.1f ms (%.0f Hz mono)", h.activeBufferMs, h.sampleRateHz))
+                            Text("Transições protegidas: \(h.protectedTransitionsCount) · Recuperações: \(h.recoveryCount)")
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(FontRegistrationManager.chicago(size: 11))
+
+                        Spacer()
+
+                        Button("Atualizar") {
+                            tonePlayer.refreshHealth()
+                        }
+                        .font(FontRegistrationManager.chicago(size: 11))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .onAppear {
+                        tonePlayer.refreshHealth()
+                    }
+                }
             }
         } label: {
             Label("Áudio", systemImage: "waveform")

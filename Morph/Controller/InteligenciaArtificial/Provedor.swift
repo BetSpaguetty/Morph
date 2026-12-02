@@ -19,7 +19,7 @@ enum NivelRaciocinio: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-enum Provedor: String, CaseIterable, Identifiable, Hashable {
+nonisolated enum Provedor: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
     case gemini
 
     var id: String { rawValue }

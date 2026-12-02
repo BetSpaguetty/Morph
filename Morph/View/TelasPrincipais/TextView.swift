@@ -5,6 +5,15 @@ struct TextView: View {
     @Environment(CRTBarrelConfig.self) private var crtConfig
     @Environment(MorphKeyboardVisualConfig.self) private var keyboardConfig
     @Environment(CRTTextInputBridge.self) private var textInputBridge
+    @Environment(SavedFilesStore.self) private var savedFilesStore
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
+
+    init(fileID: UUID? = nil) {
+        _activeSavedFileID = State(initialValue: fileID)
+        let interpretador = Interpretador()
+        _interpretador = State(initialValue: interpretador)
+        _motor = State(initialValue: MotorAoVivo(interpretador: interpretador))
+    }
 
     @State private var interpretador: Interpretador
     @State private var motor: MotorAoVivo
@@ -33,11 +42,27 @@ struct TextView: View {
     @State private var tarefaInterpretacao: Task<Void, Never>?
     @State private var revealDates: [Int: Date] = [:]
     @State private var lastRevealedWordCount = 0
+    @State private var activeSavedFileID: UUID?
+    @State private var savedStateFingerprint: SaveStateFingerprint?
+    @State private var frozenPlansContext: FrozenPlansContext?
+    @State private var hasLoadedInitialFile: Bool = false
+    @State private var saveAlertMessage: String?
 
-    init() {
-        let interpretador = Interpretador()
-        _interpretador = State(initialValue: interpretador)
-        _motor = State(initialValue: MotorAoVivo(interpretador: interpretador))
+    private struct SaveStateFingerprint: Equatable {
+        let texto: String
+        let hasInterpretation: Bool
+        let phraseSeed: Int
+        let filtros: Filtros
+        let loteIDs: [UUID]
+        let layoutKey: Int
+    }
+
+    private struct FrozenPlansContext {
+        let trimmedText: String
+        let filtros: Filtros
+        let phraseSeed: Int
+        let loteIDs: [UUID]
+        let plans: [WordAnimationPlan]
     }
 
     private var trimmedText: String {
@@ -48,8 +73,17 @@ struct TextView: View {
 
     private var isShowingHybrid: Bool { liveModeEnabled && hasText }
 
+    private var hasRestoredFrozenPlansForCurrentText: Bool {
+        guard let ctx = frozenPlansContext else { return false }
+        return ctx.trimmedText == trimmedText
+            && ctx.filtros == filtros
+            && ctx.phraseSeed == phraseSeed
+            && ctx.loteIDs == interpretador.lote.map(\.id)
+            && !ctx.plans.isEmpty
+    }
+
     private var isShowingEditor: Bool {
-        !isShowingHybrid && (isEditingText || interpretador.lote.isEmpty || !hasText)
+        !isShowingHybrid && (isEditingText || !hasInterpretedCurrentText || !hasText)
     }
 
     private var isTextInputActive: Bool { isShowingEditor || isShowingHybrid }
@@ -74,19 +108,36 @@ struct TextView: View {
     private var activeEditorWordID: Int? { activeEditorWord?.word.id }
 
     private var hasInterpretedCurrentText: Bool {
-        !interpretador.lote.isEmpty && interpretador.textoDoLote == trimmedText
+        (!interpretador.lote.isEmpty && interpretador.textoDoLote == trimmedText)
+            || hasRestoredFrozenPlansForCurrentText
+    }
+
+    private var currentSaveStateFingerprint: SaveStateFingerprint {
+        let interpreted = hasInterpretedCurrentText
+        return SaveStateFingerprint(
+            texto: texto,
+            hasInterpretation: interpreted,
+            phraseSeed: interpreted ? phraseSeed : 0,
+            filtros: interpreted ? filtros : Filtros(),
+            loteIDs: interpreted ? interpretador.lote.map(\.id) : [],
+            layoutKey: interpreted ? cachedLayoutKey : 0
+        )
     }
 
     private var activeScores: ParameterScores {
         interpretador.parameterScores(filtros: filtros)
     }
 
-    private var wordTokens: [String] {
-        let split = texto
+    private static func tokens(from text: String) -> [String] {
+        let split = text
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
             .filter { !$0.isEmpty }
         return split.isEmpty ? ["Morph"] : split
+    }
+
+    private var wordTokens: [String] {
+        Self.tokens(from: texto)
     }
 
     var body: some View {
@@ -102,7 +153,9 @@ struct TextView: View {
                     metrics: metrics,
                     onHome: sairParaInicio,
                     onSettings: abrirConfiguracoes,
-                    onTapEmptySpace: { scrollController.resignFocus() }
+                    onSave: salvarArquivo,
+                    isSaved: activeSavedFileID != nil && savedStateFingerprint == currentSaveStateFingerprint,
+                    onTapEmptySpace: { dispensarTecladoComProtecaoDeAudio() }
                 )
                 .zIndex(1)
 
@@ -121,13 +174,13 @@ struct TextView: View {
                         startsCapitalized: texto.isEmpty,
                         onInsert: { scrollController.insertText($0) },
                         onDeleteBackward: { scrollController.deleteBackward() },
-                        onDismiss: { scrollController.resignFocus() }
+                        onDismiss: { dispensarTecladoComProtecaoDeAudio() }
                     )
                     .zIndex(2)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: isVirtualKeyboardVisible)
+            .animation(showingSettingsSheet ? nil : .easeInOut(duration: 0.2), value: isVirtualKeyboardVisible)
             .clipShape(RoundedRectangle(cornerSize: metrics.cornerSize, style: .circular))
             .overlay(
                 RetroWindowFrameShape(metrics: metrics)
@@ -144,6 +197,7 @@ struct TextView: View {
             .padding(.horizontal, metrics.horizontalOuterPadding)
             .padding(.vertical, metrics.verticalOuterPadding)
             .onAppear {
+                carregarArquivoSeNecessario()
                 if liveModeEnabled {
                     atualizarDocumento()
                     iniciarModoAoVivoSeNecessario()
@@ -178,6 +232,14 @@ struct TextView: View {
                 onSelectExample: { novoTexto in selecionarExemplo(novoTexto) }
             )
         }
+        .alert("Arquivo", isPresented: Binding(
+            get: { saveAlertMessage != nil },
+            set: { if !$0 { saveAlertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { saveAlertMessage = nil }
+        } message: {
+            Text(saveAlertMessage ?? "")
+        }
         .onChange(of: texto) { _, novo in
             if liveModeEnabled {
                 atualizarDocumento()
@@ -186,8 +248,12 @@ struct TextView: View {
                 } else {
                     iniciarModoAoVivoSeNecessario()
                 }
+                recomputarScoresPorPalavra()
+            } else {
+                // Evita recalcular planos de animação a cada letra digitada enquanto o palco está oculto.
+                guard !isShowingEditor, !interpretador.lote.isEmpty else { return }
+                recomputarScoresPorPalavra()
             }
-            recomputarScoresPorPalavra()
         }
         .onChange(of: liveModeEnabled) { _, ligado in
             if ligado {
@@ -398,10 +464,131 @@ struct TextView: View {
         router.pop()
     }
 
+    private func salvarArquivo() {
+        guard hasText else {
+            saveAlertMessage = "Digite um texto antes de salvar."
+            return
+        }
+
+        let interpretation: SavedInterpretationState?
+        if hasInterpretedCurrentText {
+            if cachedWordPlans.count != wordTokens.count {
+                recomputarScoresPorPalavra()
+            }
+            let plansToFreeze = activeStagePlans
+            interpretation = SavedInterpretationState(
+                interpretedText: trimmedText,
+                phraseSeed: phraseSeed,
+                modo: interpretador.lote.isEmpty ? modo : interpretador.modoDoLote,
+                estrutura: interpretador.lote.isEmpty ? estrutura : interpretador.estruturaNoLote,
+                comEvidencia: interpretador.lote.isEmpty ? comEvidencia : interpretador.evidenciaNoLote,
+                deterministico: interpretador.lote.isEmpty ? deterministico : interpretador.deterministicoNoLote,
+                provedor: interpretador.lote.isEmpty ? interpretador.provedor : interpretador.provedorDoLote,
+                modelo: interpretador.lote.isEmpty ? interpretador.modeloAtual : interpretador.modeloDoLote,
+                filtros: filtros,
+                lote: interpretador.lote,
+                frozenPlans: plansToFreeze.map(SavedWordPlan.init(plan:))
+            )
+        } else {
+            interpretation = nil
+        }
+
+        let document = SavedMorphDocument(text: texto, interpretation: interpretation)
+        do {
+            let file = try savedFilesStore.save(document, updating: activeSavedFileID)
+            activeSavedFileID = file.id
+            savedStateFingerprint = currentSaveStateFingerprint
+            saveAlertMessage = "\(file.name) salvo."
+        } catch {
+            saveAlertMessage = "Não foi possível salvar o arquivo: \(error.localizedDescription)"
+        }
+    }
+
+    private func carregarArquivoSeNecessario() {
+        guard !hasLoadedInitialFile, let activeSavedFileID else { return }
+        hasLoadedInitialFile = true
+
+        do {
+            let document = try savedFilesStore.document(for: activeSavedFileID)
+            texto = document.text
+
+            let loadedTrimmed = document.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let saved = document.interpretation,
+               saved.interpretedText == loadedTrimmed,
+               (!saved.lote.isEmpty || !saved.frozenPlans.isEmpty) {
+                modo = saved.modo
+                estrutura = saved.estrutura
+                comEvidencia = saved.comEvidencia
+                deterministico = saved.deterministico
+                filtros = saved.filtros
+                phraseSeed = saved.phraseSeed
+
+                if !saved.lote.isEmpty {
+                    interpretador.restaurarLote(
+                        lote: saved.lote,
+                        textoDoLote: saved.interpretedText,
+                        modo: saved.modo,
+                        estrutura: saved.estrutura,
+                        comEvidencia: saved.comEvidencia,
+                        deterministico: saved.deterministico,
+                        provedor: saved.provedor,
+                        modelo: saved.modelo
+                    )
+                }
+
+                let tokens = Self.tokens(from: document.text)
+                let rebuilt = saved.frozenPlans.map { $0.toWordAnimationPlan() }
+                if rebuilt.count == tokens.count && zip(rebuilt, tokens).allSatisfy({ $0.word == $1 }) {
+                    frozenPlansContext = FrozenPlansContext(
+                        trimmedText: loadedTrimmed,
+                        filtros: saved.filtros,
+                        phraseSeed: saved.phraseSeed,
+                        loteIDs: saved.lote.map(\.id),
+                        plans: rebuilt
+                    )
+                    aplicarPlanos(rebuilt)
+                } else {
+                    frozenPlansContext = nil
+                    recomputarScoresPorPalavra()
+                }
+
+                stageReferenceDate = .now
+                isEditingText = !hasInterpretedCurrentText
+            } else {
+                frozenPlansContext = nil
+                isEditingText = true
+            }
+
+            savedStateFingerprint = currentSaveStateFingerprint
+        } catch {
+            saveAlertMessage = "Não foi possível abrir o arquivo: \(error.localizedDescription)"
+        }
+    }
+
+    private func dispensarTecladoComProtecaoDeAudio() {
+        guard scrollController.isFocused else { return }
+        let dismiss = {
+            scrollController.resignFocus()
+        }
+        // Protege tanto o `resignFirstResponder()` quanto a primeira inicialização da IA em texto novo ou salvo.
+        if let tonePlayer {
+            tonePlayer.duckAndPerform(hold: hasInterpretedCurrentText ? 0.35 : 0.55, action: dismiss)
+        } else {
+            dismiss()
+        }
+    }
+
     private func abrirConfiguracoes() {
-        suppressKeyboardTrigger = true
-        scrollController.resignFocus()
-        showingSettingsSheet = true
+        let openSheet = {
+            suppressKeyboardTrigger = true
+            scrollController.resignFocus()
+            showingSettingsSheet = true
+        }
+        if let tonePlayer {
+            tonePlayer.duckAndPerform(hold: 0.42, action: openSheet)
+        } else {
+            openSheet()
+        }
     }
 
     private func voltarParaEdicao() {
@@ -422,6 +609,9 @@ struct TextView: View {
         }
 
         if hasInterpretedCurrentText {
+            if cachedWordPlans.count != wordTokens.count {
+                recomputarScoresPorPalavra()
+            }
             withAnimation(.easeInOut(duration: 0.2)) {
                 isEditingText = false
             }
@@ -444,7 +634,19 @@ struct TextView: View {
         )
     }
 
+    private func aplicarPlanos(_ plans: [WordAnimationPlan]) {
+        cachedWordScores = plans.map(\.scores)
+        cachedWordPlans = plans
+        cachedWordSpacings = MorphWordsCanvasView.computeWordSpacings(plans: plans)
+        cachedLayoutKey = MorphWordsCanvasView.computeLayoutKey(plans: plans)
+    }
+
     private func recomputarScoresPorPalavra() {
+        if hasRestoredFrozenPlansForCurrentText, let ctx = frozenPlansContext {
+            aplicarPlanos(ctx.plans)
+            return
+        }
+        frozenPlansContext = nil
         let tokens = wordTokens
         let scores: [ParameterScores]
         if liveModeEnabled {
@@ -463,10 +665,7 @@ struct TextView: View {
             scoresPerWord: scores,
             phraseSeed: phraseSeed
         )
-        cachedWordScores = scores
-        cachedWordPlans = plans
-        cachedWordSpacings = MorphWordsCanvasView.computeWordSpacings(plans: plans)
-        cachedLayoutKey = MorphWordsCanvasView.computeLayoutKey(plans: plans)
+        aplicarPlanos(plans)
     }
 
     private func atualizarDocumento() {
@@ -542,6 +741,7 @@ struct TextView: View {
             await MainActor.run {
                 if !interpretador.lote.isEmpty && !isDismissingScreen {
                     // Opção A: gera novo seed 1x por interpretação concluída e congela os planos fora dos 60fps.
+                    frozenPlansContext = nil
                     phraseSeed = Int.random(in: 1...Int.max)
                     recomputarScoresPorPalavra()
                     stageReferenceDate = .now
@@ -623,4 +823,5 @@ private struct MorphStageScrollContainer<Content: View>: View {
         .environment(CRTBarrelConfig())
         .environment(MorphKeyboardVisualConfig())
         .environment(CRTTextInputBridge())
+        .environment(SavedFilesStore())
 }

@@ -15,6 +15,8 @@ final class CRTTextInputContainerView: UIView, UIGestureRecognizerDelegate {
     var excludedFrames: [String: CGRect] = [:]
     var barrelTransform: CRTBarrelTransform = .identity
     var allowsDirectHitTesting = true
+    /// Gancho opcional para atenuar o tom de 130 Hz antes de `becomeFirstResponder()` acordar o XPC de teclado.
+    var onBeforeFirstResponder: ((@escaping () -> Void) -> Void)?
 
     private lazy var crtTapRecognizer: UITapGestureRecognizer = {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleWarpedTap(_:)))
@@ -70,15 +72,28 @@ final class CRTTextInputContainerView: UIView, UIGestureRecognizerDelegate {
         let logicalPoint = barrelTransform.screenToLogical(screenPoint)
         let pointInTextView = convert(logicalPoint, to: textView)
 
-        if !textView.isFirstResponder {
-            _ = textView.becomeFirstResponder()
-        }
-
         let applyCaretPosition = { [weak textView] in
             guard let textView, textView.selectedRange.length == 0 else { return }
             if let pos = textView.closestPosition(to: pointInTextView) {
                 textView.selectedTextRange = textView.textRange(from: pos, to: pos)
             }
+        }
+
+        if !textView.isFirstResponder {
+            let activate = { [weak textView] in
+                guard let textView else { return }
+                if !textView.isFirstResponder {
+                    _ = textView.becomeFirstResponder()
+                }
+                applyCaretPosition()
+                DispatchQueue.main.async(execute: applyCaretPosition)
+            }
+            if let onBeforeFirstResponder {
+                onBeforeFirstResponder(activate)
+            } else {
+                activate()
+            }
+            return
         }
 
         applyCaretPosition()
@@ -88,6 +103,7 @@ final class CRTTextInputContainerView: UIView, UIGestureRecognizerDelegate {
 }
 
 struct CRTTextInputOverlay: UIViewRepresentable {
+    @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
     @Binding var text: String
     let session: CRTTextInputBridge.Session
     let editorFrame: CGRect
@@ -125,6 +141,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         container.excludedFrames = excludedFrames
         container.barrelTransform = barrelTransform
         container.allowsDirectHitTesting = allowsDirectHitTesting
+        container.onBeforeFirstResponder = makeFocusDuckHandler()
         applyLayout(to: tv)
 
         let controller = session.scrollController
@@ -152,6 +169,7 @@ struct CRTTextInputOverlay: UIViewRepresentable {
         uiView.excludedFrames = excludedFrames
         uiView.barrelTransform = barrelTransform
         uiView.allowsDirectHitTesting = allowsDirectHitTesting
+        uiView.onBeforeFirstResponder = makeFocusDuckHandler()
 
         if tv.useSystemKeyboard != session.useSystemKeyboard {
             tv.useSystemKeyboard = session.useSystemKeyboard
@@ -172,6 +190,17 @@ struct CRTTextInputOverlay: UIViewRepresentable {
     static func dismantleUIView(_ uiView: CRTTextInputContainerView, coordinator: Coordinator) {
         uiView.textView.stopBlinking()
         coordinator.detach()
+    }
+
+    private func makeFocusDuckHandler() -> ((@escaping () -> Void) -> Void)? {
+        guard let tonePlayer else { return nil }
+        return { [weak tonePlayer] action in
+            if let tonePlayer {
+                tonePlayer.duckAndPerform(hold: 0.40, action: action)
+            } else {
+                action()
+            }
+        }
     }
 
     private func applyLayout(to tv: RetroCaretTextView) {
@@ -243,8 +272,14 @@ struct CRTTextInputOverlay: UIViewRepresentable {
             let reqID = parent.session.focusRequestID
             guard reqID != lastHandledFocusID else { return }
             lastHandledFocusID = reqID
-            DispatchQueue.main.async { [weak tv] in
-                _ = tv?.becomeFirstResponder()
+            if let tonePlayer = parent.tonePlayer {
+                tonePlayer.duckAndPerform(hold: 0.40) { [weak tv] in
+                    _ = tv?.becomeFirstResponder()
+                }
+            } else {
+                DispatchQueue.main.async { [weak tv] in
+                    _ = tv?.becomeFirstResponder()
+                }
             }
         }
 

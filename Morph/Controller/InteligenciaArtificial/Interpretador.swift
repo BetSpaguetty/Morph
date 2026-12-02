@@ -122,6 +122,32 @@ final class Interpretador {
 
     // MARK: - Execução
 
+    func restaurarLote(
+        lote: [Execucao],
+        textoDoLote: String,
+        modo: ModoChamadas,
+        estrutura: EstruturaResposta,
+        comEvidencia: Bool,
+        deterministico: Bool,
+        provedor: Provedor,
+        modelo: String
+    ) {
+        self.lote = lote
+        self.execucoes = lote
+        self.execucoesDoClique = lote
+        self.falhasDoClique = []
+        self.textoDoLote = textoDoLote
+        self.modoDoLote = modo
+        self.estruturaNoLote = estrutura
+        self.evidenciaNoLote = comEvidencia
+        self.deterministicoNoLote = deterministico
+        self.provedorDoLote = provedor
+        self.modeloDoLote = modelo
+        self.executando = false
+        self.progresso = ""
+        self.erro = nil
+    }
+
     func rodar(texto: String, repeticoes: Int, modo: ModoChamadas,
                estrutura: EstruturaResposta = .partes,
                comEvidencia: Bool, deterministico: Bool) async {

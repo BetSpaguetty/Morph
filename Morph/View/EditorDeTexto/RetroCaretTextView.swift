@@ -44,7 +44,7 @@ final class RetroCaretTextView: UITextView {
 
     private var blinkTimer: Timer?
     private var lastMetrics = RetroScrollMetrics()
-    private var lastLayoutHeight: CGFloat = 0
+    private var lastLayoutSize: CGSize = .zero
 
     convenience init() {
         let storage = NSTextStorage()
@@ -266,14 +266,16 @@ final class RetroCaretTextView: UITextView {
     override func layoutSubviews() {
         super.layoutSubviews()
         syncMirrorContainerGeometry()
-        suppressNativeSelectionHighlight(in: self)
-        if bounds.height > 1 && lastLayoutHeight > 1 && bounds.height < lastLayoutHeight - 1 && isFirstResponder {
+        let sizeChanged = abs(bounds.width - lastLayoutSize.width) > 0.5 || abs(bounds.height - lastLayoutSize.height) > 0.5
+        if bounds.height > 1 && lastLayoutSize.height > 1 && bounds.height < lastLayoutSize.height - 1 && isFirstResponder {
             scrollCaretToVisible(animated: false)
         }
-        lastLayoutHeight = bounds.height
+        lastLayoutSize = bounds.size
         updateCaretBlinkState(resetBlink: false)
         publishScrollMetrics()
-        onVisualChanged?()
+        if sizeChanged {
+            onVisualChanged?()
+        }
     }
 
     func markMirrorDirty() {
