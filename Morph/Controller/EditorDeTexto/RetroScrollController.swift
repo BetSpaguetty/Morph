@@ -8,6 +8,7 @@ final class RetroScrollController {
     var metrics = RetroScrollMetrics()
     var keyboardOverlap: CGFloat = 0
     var isFocused: Bool = false
+    var caretUTF16Offset: Int = 0
     var renderVersion: Int = 0
     weak var textView: RetroCaretTextView?
 
@@ -21,6 +22,21 @@ final class RetroScrollController {
 
     func deleteBackward() {
         textView?.deleteVirtualBackward()
+    }
+
+    func setCaret(utf16Offset: Int, focus: Bool = true) {
+        guard let tv = textView else { return }
+        let length = (tv.text as NSString?)?.length ?? 0
+        let location = min(max(0, utf16Offset), length)
+        tv.selectedRange = NSRange(location: location, length: 0)
+        caretUTF16Offset = location
+        if focus && !tv.isFirstResponder {
+            _ = tv.becomeFirstResponder()
+        }
+    }
+
+    func focusEditor() {
+        _ = textView?.becomeFirstResponder()
     }
 
     func scrollToProgress(_ progress: CGFloat) {

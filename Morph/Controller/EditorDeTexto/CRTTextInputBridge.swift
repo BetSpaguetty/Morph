@@ -12,6 +12,7 @@ final class CRTTextInputBridge {
         var focusRequestID: Int
         var useSystemKeyboard: Bool
         var isVirtualKeyboardVisible: Bool = false
+        var allowsDirectHitTesting: Bool = true
         var onKeyboardDismissed: () -> Void
     }
 
