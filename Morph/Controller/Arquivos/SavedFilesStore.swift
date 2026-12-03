@@ -239,6 +239,28 @@ final class SavedFilesStore {
         }
     }
 
+    func delete(id: UUID) throws {
+        guard let index = files.firstIndex(where: { $0.id == id }) else {
+            throw SavedFilesError.fileNotFound
+        }
+
+        let file = files[index]
+        let candidates = [
+            folderURL.appendingPathComponent(file.name),
+            documentsURL.appendingPathComponent(file.name)
+        ]
+        for url in candidates where fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+
+        var updatedFiles = files
+        updatedFiles.remove(at: index)
+        try Self.writeIndex(updatedFiles, folderURL: folderURL, indexURL: indexURL)
+
+        files = updatedFiles
+        reloadGeneration &+= 1
+    }
+
     /// Executa a leitura e varredura de disco fora da Main Thread para não travar transições para a tela de Arquivos.
     func reload() {
         reloadGeneration &+= 1
@@ -493,6 +515,25 @@ extension SavedFilesStore {
 
             let thirdFile = try storeAfterLegacy.save(SavedMorphDocument(text: "Terceiro"))
             assert(thirdFile.name == "morph3.morph", "Numeração deve avançar sem colidir com stems existentes")
+
+            // 4. Exclusão remove do disco, do índice e não ressurge ao reescanear
+            try storeAfterLegacy.delete(id: thirdFile.id)
+            assert(!storeAfterLegacy.files.contains(where: { $0.id == thirdFile.id }), "Arquivo excluído deve sair da lista")
+            let thirdURL = tempRoot.appendingPathComponent("MorphFiles/morph3.morph")
+            assert(!fm.fileExists(atPath: thirdURL.path), "Arquivo excluído deve ser removido do disco")
+            let scannedAfterDelete = Self.scanSavedFilesOnDisk(
+                folderURL: tempRoot.appendingPathComponent("MorphFiles", isDirectory: true),
+                indexURL: tempRoot.appendingPathComponent("MorphFiles/index.json"),
+                documentsURL: tempRoot
+            )
+            assert(!scannedAfterDelete.contains(where: { $0.name == "morph3.morph" }), "Arquivo excluído não deve reaparecer no scan")
+            var threwOnMissing = false
+            do {
+                try storeAfterLegacy.delete(id: UUID())
+            } catch {
+                threwOnMissing = true
+            }
+            assert(threwOnMissing, "Excluir ID inexistente deve lançar erro")
         } catch {
             assertionFailure("SavedFilesStore.runSelfCheck falhou: \(error)")
         }
