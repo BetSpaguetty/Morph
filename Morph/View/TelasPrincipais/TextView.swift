@@ -498,7 +498,7 @@ struct TextView: View {
             let file = try savedFilesStore.save(document, updating: activeSavedFileID)
             activeSavedFileID = file.id
             savedStateFingerprint = currentSaveStateFingerprint
-            saveAlertMessage = "\(file.name) salvo."
+            saveAlertMessage = "\(file.displayTitle) salvo."
         } catch {
             saveAlertMessage = "Não foi possível salvar o arquivo: \(error.localizedDescription)"
         }

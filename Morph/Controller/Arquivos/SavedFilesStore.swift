@@ -6,6 +6,36 @@ nonisolated struct SavedMorphFile: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var name: String
     var savedAt: Date
+    var title: String?
+    var hasCustomTitle: Bool
+
+    init(
+        id: UUID,
+        name: String,
+        savedAt: Date,
+        title: String? = nil,
+        hasCustomTitle: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.savedAt = savedAt
+        self.title = title
+        self.hasCustomTitle = hasCustomTitle
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        savedAt = try container.decode(Date.self, forKey: .savedAt)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        hasCustomTitle = try container.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
+    }
+
+    var displayTitle: String {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? name : trimmed
+    }
 }
 
 nonisolated struct SavedEffectSlot: Codable, Equatable, Sendable {
@@ -56,15 +86,21 @@ nonisolated struct SavedMorphDocument: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let text: String
     let interpretation: SavedInterpretationState?
+    var title: String?
+    var hasCustomTitle: Bool?
 
     init(
         schemaVersion: Int = Self.currentSchemaVersion,
         text: String,
-        interpretation: SavedInterpretationState? = nil
+        interpretation: SavedInterpretationState? = nil,
+        title: String? = nil,
+        hasCustomTitle: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.text = text
         self.interpretation = interpretation
+        self.title = title
+        self.hasCustomTitle = hasCustomTitle
     }
 }
 
@@ -176,14 +212,14 @@ final class SavedFilesStore {
     func save(_ document: SavedMorphDocument, updating id: UUID? = nil) throws -> SavedMorphFile {
         try fileManager.createDirectory(at: folderURL, withIntermediateDirectories: true, attributes: nil)
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(document)
-
         var updatedFiles = files
         let file: SavedMorphFile
         let targetURL: URL
         let oldURLToRemove: URL?
+        var documentToPersist = document
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
 
         if let id, let existingIndex = updatedFiles.firstIndex(where: { $0.id == id }) {
             let existing = updatedFiles[existingIndex]
@@ -192,17 +228,41 @@ final class SavedFilesStore {
                 ? existing.name
                 : upgradedMorphName(from: existing.name, excluding: existing.id)
             targetURL = folderURL.appendingPathComponent(targetName)
+
+            let resolvedTitle = existing.hasCustomTitle
+                ? existing.displayTitle
+                : (Self.autoTitle(from: document.text) ?? existing.title)
+            documentToPersist.title = resolvedTitle
+            documentToPersist.hasCustomTitle = existing.hasCustomTitle
+            let data = try encoder.encode(documentToPersist)
             try data.write(to: targetURL, options: .atomic)
 
-            file = SavedMorphFile(id: existing.id, name: targetName, savedAt: .now)
+            file = SavedMorphFile(
+                id: existing.id,
+                name: targetName,
+                savedAt: .now,
+                title: resolvedTitle,
+                hasCustomTitle: existing.hasCustomTitle
+            )
             updatedFiles[existingIndex] = file
             oldURLToRemove = oldURL.standardizedFileURL != targetURL.standardizedFileURL ? oldURL : nil
         } else {
             let newName = nextFileName()
             targetURL = folderURL.appendingPathComponent(newName)
+
+            let resolvedTitle = Self.autoTitle(from: document.text)
+            documentToPersist.title = resolvedTitle
+            documentToPersist.hasCustomTitle = false
+            let data = try encoder.encode(documentToPersist)
             try data.write(to: targetURL, options: .atomic)
 
-            file = SavedMorphFile(id: UUID(), name: newName, savedAt: .now)
+            file = SavedMorphFile(
+                id: UUID(),
+                name: newName,
+                savedAt: .now,
+                title: resolvedTitle,
+                hasCustomTitle: false
+            )
             updatedFiles.append(file)
             oldURLToRemove = nil
         }
@@ -217,6 +277,67 @@ final class SavedFilesStore {
             try? fileManager.removeItem(at: oldURLToRemove)
         }
         return file
+    }
+
+    @discardableResult
+    func rename(id: UUID, to newTitle: String) throws -> SavedMorphFile {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw SavedFilesError.emptyTitle
+        }
+        guard let index = files.firstIndex(where: { $0.id == id }) else {
+            throw SavedFilesError.fileNotFound
+        }
+
+        var file = files[index]
+        file.title = trimmed
+        file.hasCustomTitle = true
+
+        // Espelha o título no arquivo .morph para sobreviver à reconstrução do index.json.
+        let url = fileURL(named: file.name)
+        if url.pathExtension.lowercased() == Self.documentExtension,
+           let rawData = try? Data(contentsOf: url) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if var doc = try? decoder.decode(SavedMorphDocument.self, from: rawData) {
+                doc.title = trimmed
+                doc.hasCustomTitle = true
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let encoded = try encoder.encode(doc)
+                try encoded.write(to: url, options: .atomic)
+            }
+        }
+
+        var updatedFiles = files
+        updatedFiles[index] = file
+        try Self.writeIndex(updatedFiles, folderURL: folderURL, indexURL: indexURL)
+
+        files = updatedFiles
+        reloadGeneration &+= 1
+        return file
+    }
+
+    func delete(id: UUID) throws {
+        guard let index = files.firstIndex(where: { $0.id == id }) else {
+            throw SavedFilesError.fileNotFound
+        }
+
+        let file = files[index]
+        let candidates = [
+            folderURL.appendingPathComponent(file.name),
+            documentsURL.appendingPathComponent(file.name)
+        ]
+        for url in candidates where fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+
+        var updatedFiles = files
+        updatedFiles.remove(at: index)
+        try Self.writeIndex(updatedFiles, folderURL: folderURL, indexURL: indexURL)
+
+        files = updatedFiles
+        reloadGeneration &+= 1
     }
 
     func document(for id: UUID) throws -> SavedMorphDocument {
@@ -297,6 +418,68 @@ final class SavedFilesStore {
         return collides ? nextFileName() : candidate
     }
 
+    nonisolated static func autoTitle(from text: String, maxWords: Int = 5, maxCharacters: Int = 34) -> String? {
+        guard let firstLine = text
+            .components(separatedBy: .newlines)
+            .map({ $0.trimmingCharacters(in: .whitespaces) })
+            .first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+
+        let words = firstLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return nil }
+
+        var chosen: [String] = []
+        var totalLength = 0
+        var truncated = false
+
+        for word in words {
+            if chosen.count >= maxWords {
+                truncated = true
+                break
+            }
+            let addition = chosen.isEmpty ? word.count : word.count + 1
+            if totalLength + addition > maxCharacters {
+                if chosen.isEmpty {
+                    let prefix = String(word.prefix(max(1, maxCharacters - 1)))
+                    chosen.append(prefix)
+                }
+                truncated = true
+                break
+            }
+            chosen.append(word)
+            totalLength += addition
+        }
+
+        let joined = chosen.joined(separator: " ")
+        if truncated {
+            let cleaned = joined.trimmingCharacters(in: CharacterSet(charactersIn: ",;:-"))
+            let base = cleaned.isEmpty ? joined : cleaned
+            return "\(base)…"
+        }
+        return joined
+    }
+
+    private nonisolated static func metadataFromDisk(at url: URL) -> (title: String?, hasCustomTitle: Bool) {
+        if url.pathExtension.lowercased() == "txt" {
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            return (autoTitle(from: text), false)
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            return (nil, false)
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let doc = try? decoder.decode(SavedMorphDocument.self, from: data) else {
+            return (nil, false)
+        }
+        let savedTitle = doc.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let savedTitle, !savedTitle.isEmpty {
+            return (savedTitle, doc.hasCustomTitle == true)
+        }
+        return (autoTitle(from: doc.text), false)
+    }
+
     private nonisolated static func scanSavedFilesOnDisk(
         folderURL: URL,
         indexURL: URL,
@@ -330,17 +513,29 @@ final class SavedFilesStore {
         )
         .values
         .compactMap { url -> SavedMorphFile? in
-            if let known = knownByName[url.lastPathComponent] {
+            if var known = knownByName[url.lastPathComponent] {
+                if known.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                    let meta = metadataFromDisk(at: url)
+                    known.title = meta.title
+                    known.hasCustomTitle = meta.hasCustomTitle
+                }
                 return known
             }
             guard let modifiedAt = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
                 return nil
             }
-            return SavedMorphFile(id: UUID(), name: url.lastPathComponent, savedAt: modifiedAt)
+            let meta = metadataFromDisk(at: url)
+            return SavedMorphFile(
+                id: UUID(),
+                name: url.lastPathComponent,
+                savedAt: modifiedAt,
+                title: meta.title,
+                hasCustomTitle: meta.hasCustomTitle
+            )
         }
         .sorted { $0.savedAt > $1.savedAt }
 
-        if Set(result.map(\.name)) != Set(decoded.map(\.name)) {
+        if result != decoded {
             try? writeIndex(result, folderURL: folderURL, indexURL: indexURL)
         }
         return result
@@ -358,6 +553,7 @@ final class SavedFilesStore {
 private enum SavedFilesError: LocalizedError {
     case fileNotFound
     case corruptedDocument
+    case emptyTitle
 
     var errorDescription: String? {
         switch self {
@@ -365,6 +561,8 @@ private enum SavedFilesError: LocalizedError {
             return "Este arquivo não está mais disponível."
         case .corruptedDocument:
             return "O arquivo salvo está corrompido ou em um formato incompatível."
+        case .emptyTitle:
+            return "Digite um nome para o arquivo."
         }
     }
 }
@@ -437,6 +635,7 @@ extension SavedFilesStore {
 
             let savedFile = try store.save(savedDoc)
             assert(savedFile.name == "morph1.morph", "Novo arquivo deve usar extensão .morph")
+            assert(savedFile.displayTitle == "Fogo gelado silêncio" && !savedFile.hasCustomTitle, "Auto-título deve usar as primeiras palavras")
 
             // Recarrega do disco via scanner (simulando reabertura do app)
             let scanned = Self.scanSavedFilesOnDisk(
@@ -447,7 +646,8 @@ extension SavedFilesStore {
             assert(scanned.count == 1 && scanned[0].id == savedFile.id, "Scanner deve preservar id do index.json")
 
             let reloadedDoc = try store.document(for: savedFile.id)
-            assert(reloadedDoc == savedDoc, "Documento recarregado deve ser idêntico ao salvo")
+            assert(reloadedDoc.text == savedDoc.text && reloadedDoc.interpretation == savedDoc.interpretation, "Documento recarregado deve preservar texto e interpretação")
+            assert(reloadedDoc.title == "Fogo gelado silêncio", "Título deve ser espelhado no arquivo .morph")
             let restoredPlans = reloadedDoc.interpretation!.frozenPlans.map { $0.toWordAnimationPlan() }
             assert(restoredPlans == originalPlans, "Planos congelados devem reconstruir WordAnimationPlan idêntico")
 
@@ -491,8 +691,41 @@ extension SavedFilesStore {
             assert(migrated.id == legacyEntry.id && migrated.name == "morph2.morph", "Re-salvar .txt deve migrar para .morph mantendo o id")
             assert(!fm.fileExists(atPath: legacyURL.path), "Arquivo .txt antigo deve ser removido após migração bem-sucedida")
 
-            let thirdFile = try storeAfterLegacy.save(SavedMorphDocument(text: "Terceiro"))
+            let thirdFile = try storeAfterLegacy.save(SavedMorphDocument(text: "O fogo abrasador derreteu o vento de gelo na montanha"))
             assert(thirdFile.name == "morph3.morph", "Numeração deve avançar sem colidir com stems existentes")
+            assert(thirdFile.displayTitle == "O fogo abrasador derreteu o…", "Auto-título longo deve truncar em fronteira de palavra")
+
+            // 4. Renomeação manual persiste e não é sobrescrita ao re-salvar o texto
+            let renamed = try storeAfterLegacy.rename(id: thirdFile.id, to: "Poema de Inverno")
+            assert(renamed.displayTitle == "Poema de Inverno" && renamed.hasCustomTitle, "Renomeação deve marcar título personalizado")
+            let resavedAfterRename = try storeAfterLegacy.save(SavedMorphDocument(text: "Outro texto qualquer"), updating: thirdFile.id)
+            assert(resavedAfterRename.displayTitle == "Poema de Inverno" && resavedAfterRename.hasCustomTitle, "Re-salvar não deve sobrescrever título renomeado")
+            var threwOnEmptyRename = false
+            do {
+                _ = try storeAfterLegacy.rename(id: thirdFile.id, to: "   ")
+            } catch {
+                threwOnEmptyRename = true
+            }
+            assert(threwOnEmptyRename, "Renomear com nome vazio deve lançar erro")
+
+            // 5. Exclusão remove do disco, do índice e não ressurge ao reescanear
+            try storeAfterLegacy.delete(id: thirdFile.id)
+            assert(!storeAfterLegacy.files.contains(where: { $0.id == thirdFile.id }), "Arquivo excluído deve sair da lista")
+            let thirdURL = tempRoot.appendingPathComponent("MorphFiles/morph3.morph")
+            assert(!fm.fileExists(atPath: thirdURL.path), "Arquivo excluído deve ser removido do disco")
+            let scannedAfterDelete = Self.scanSavedFilesOnDisk(
+                folderURL: tempRoot.appendingPathComponent("MorphFiles", isDirectory: true),
+                indexURL: tempRoot.appendingPathComponent("MorphFiles/index.json"),
+                documentsURL: tempRoot
+            )
+            assert(!scannedAfterDelete.contains(where: { $0.name == "morph3.morph" }), "Arquivo excluído não deve reaparecer no scan")
+            var threwOnMissing = false
+            do {
+                try storeAfterLegacy.delete(id: UUID())
+            } catch {
+                threwOnMissing = true
+            }
+            assert(threwOnMissing, "Excluir ID inexistente deve lançar erro")
         } catch {
             assertionFailure("SavedFilesStore.runSelfCheck falhou: \(error)")
         }
