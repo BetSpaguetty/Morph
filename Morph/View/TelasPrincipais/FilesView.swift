@@ -68,7 +68,7 @@ struct FilesView: View {
             .padding(.horizontal, metrics.horizontalOuterPadding)
             .padding(.vertical, metrics.verticalOuterPadding)
         }
-        .sheet(item: $filePendingExport) { file in
+        .fullScreenCover(item: $filePendingExport) { file in
             VideoExportOptionsSheet(
                 fileTitle: file.displayTitle,
                 crtVisual: MorphExportCRTVisual(config: crtConfig),
@@ -80,6 +80,7 @@ struct FilesView: View {
                     iniciarExportacao(file, style: style)
                 }
             )
+            .presentationBackground(Color.black.opacity(0.45))
         }
         .sheet(item: $exportedVideo, onDismiss: limparVideoTemporario) { item in
             ActivityShareSheet(items: [item.url])
@@ -125,6 +126,7 @@ struct FilesView: View {
             Text(fileErrorMessage ?? "")
         }
         .onAppear {
+            tonePlayer?.setSuppressed(true, reason: "filesScreen")
             savedFilesStore.reload()
             scrollOffset = 0
             dragStartOffset = nil
@@ -132,6 +134,7 @@ struct FilesView: View {
         .onDisappear {
             cancelarExportacao()
             limparVideoTemporario()
+            tonePlayer?.setSuppressed(false, reason: "filesScreen", resumeDelay: 0.35)
         }
     }
 
@@ -211,39 +214,17 @@ struct FilesView: View {
                                 actionButtonWidth: Self.actionButtonWidthBase * metrics.headerScale,
                                 actionsSpacing: Self.actionsSpacingBase * metrics.headerScale,
                                 onSelect: {
-                                    guard exportProgress == nil else { return }
-                                    let openFile = {
-                                        guard router.current == .files else { return }
-                                        router.push(.editor(fileID: file.id))
-                                    }
-                                    if let tonePlayer {
-                                        tonePlayer.duckAndPerform(hold: 0.40, action: openFile)
-                                    } else {
-                                        openFile()
-                                    }
+                                    guard exportProgress == nil, router.current == .files else { return }
+                                    router.push(.editor(fileID: file.id))
                                 },
                                 onShare: {
                                     guard exportProgress == nil else { return }
-                                    let openExport = {
-                                        filePendingExport = file
-                                    }
-                                    if let tonePlayer {
-                                        tonePlayer.duckAndPerform(hold: 0.38, action: openExport)
-                                    } else {
-                                        openExport()
-                                    }
+                                    filePendingExport = file
                                 },
                                 onRename: {
                                     guard exportProgress == nil else { return }
-                                    let startRename = {
-                                        renameDraft = file.displayTitle
-                                        filePendingRename = file
-                                    }
-                                    if let tonePlayer {
-                                        tonePlayer.duckAndPerform(hold: 0.42, action: startRename)
-                                    } else {
-                                        startRename()
-                                    }
+                                    renameDraft = file.displayTitle
+                                    filePendingRename = file
                                 },
                                 onDelete: {
                                     guard exportProgress == nil else { return }
@@ -300,12 +281,14 @@ struct FilesView: View {
     }
 
     private func exportProgressOverlay(progress: Double, scale: CGFloat) -> some View {
-        ZStack {
-            Color.black.opacity(0.24)
+        let clamped = min(1, max(0, progress))
+        return ZStack {
+            // Bloqueia toques na lista sem criar mancha escura recortada dentro da moldura CRT.
+            Color.clear
                 .contentShape(Rectangle())
 
             VStack(spacing: 12 * scale) {
-                Text("Gerando vídeo… \(Int((min(1, max(0, progress)) * 100).rounded()))%")
+                Text("Gerando vídeo… \(Int((clamped * 100).rounded()))%")
                     .font(FontRegistrationManager.chicago(size: 16 * scale).bold())
                     .foregroundStyle(RetroTerminalStyle.ink)
                     .monospacedDigit()
@@ -317,9 +300,21 @@ struct FilesView: View {
                         .lineLimit(1)
                 }
 
-                ProgressView(value: min(1, max(0, progress)))
-                    .tint(RetroTerminalStyle.ink)
-                    .frame(maxWidth: 220 * scale)
+                // Barra 100% SwiftUI (UIProgressView não é rasterizado dentro do .layerEffect Metal do CRT).
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .fill(RetroTerminalStyle.ink.opacity(0.16))
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .fill(RetroTerminalStyle.ink)
+                            .frame(width: barGeo.size.width * clamped)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .stroke(RetroTerminalStyle.ink.opacity(0.72), lineWidth: 1.2)
+                    )
+                }
+                .frame(width: 220 * scale, height: 12 * scale)
 
                 Button {
                     cancelarExportacao()
@@ -342,8 +337,9 @@ struct FilesView: View {
             .padding(.vertical, 18 * scale)
             .background(
                 RoundedRectangle(cornerRadius: 12 * scale, style: .continuous)
-                    .fill(Color(red: 238.0 / 255, green: 230.0 / 255, blue: 184.0 / 255).opacity(0.96))
+                    .fill(Color(red: 238.0 / 255, green: 230.0 / 255, blue: 184.0 / 255).opacity(0.98))
                     .stroke(RetroTerminalStyle.ink, lineWidth: max(1.5, 2 * scale))
+                    .shadow(color: Color.black.opacity(0.22), radius: 10 * scale, y: 4 * scale)
             )
             .padding(.horizontal, 24 * scale)
         }
@@ -368,8 +364,8 @@ struct FilesView: View {
 
         exportTask = Task {
             do {
-                // Aguarda o fechamento da sheet de opções antes de iniciar a captura offscreen.
-                try await Task.sleep(for: .milliseconds(180))
+                // Aguarda o fechamento do pop-up de opções antes de iniciar a captura offscreen.
+                try await Task.sleep(for: .milliseconds(220))
                 let url = try await MorphVideoExporter.export(
                     document: document,
                     title: title,
@@ -386,15 +382,7 @@ struct FilesView: View {
                 exportProgress = nil
                 exportTask = nil
                 lastExportedURL = url
-
-                let presentShare = {
-                    exportedVideo = ExportedVideoShareItem(url: url)
-                }
-                if let tonePlayer {
-                    tonePlayer.duckAndPerform(hold: 0.35, action: presentShare)
-                } else {
-                    presentShare()
-                }
+                exportedVideo = ExportedVideoShareItem(url: url)
             } catch is CancellationError {
                 exportProgress = nil
                 exportTask = nil
