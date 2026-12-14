@@ -84,6 +84,9 @@ final class SineTonePlayer {
     @ObservationIgnored private let audioQueue = DispatchQueue(label: "morph.audio.sineTone", qos: .userInitiated)
     @ObservationIgnored private let core = AudioCore()
     @ObservationIgnored private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var desiredByApp = false
+    @ObservationIgnored private var suppressionReasons: Set<String> = []
+    @ObservationIgnored private var pendingResumeTask: Task<Void, Never>?
 
     init() {
         registerNotifications()
@@ -100,6 +103,48 @@ final class SineTonePlayer {
     }
 
     func start() {
+        desiredByApp = true
+        applyEffectivePlaybackState()
+    }
+
+    func stop() {
+        desiredByApp = false
+        applyEffectivePlaybackState()
+    }
+
+    /// Silencia o tom enquanto um fluxo específico (ex.: tela de arquivos/exportação) estiver ativo,
+    /// sem sobrescrever a preferência do usuário nem conflitar com mudanças de `scenePhase`.
+    func setSuppressed(_ suppressed: Bool, reason: String, resumeDelay: TimeInterval = 0) {
+        if suppressed {
+            suppressionReasons.insert(reason)
+        } else {
+            suppressionReasons.remove(reason)
+        }
+        applyEffectivePlaybackState(resumeDelay: suppressed ? 0 : resumeDelay)
+    }
+
+    private func applyEffectivePlaybackState(resumeDelay: TimeInterval = 0) {
+        pendingResumeTask?.cancel()
+        pendingResumeTask = nil
+
+        let shouldPlay = desiredByApp && suppressionReasons.isEmpty
+        if shouldPlay {
+            if resumeDelay > 0 {
+                let delayMs = Int((resumeDelay * 1000.0).rounded())
+                pendingResumeTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self, self.desiredByApp, self.suppressionReasons.isEmpty else { return }
+                    self.startAudioCore()
+                }
+            } else {
+                startAudioCore()
+            }
+        } else {
+            stopAudioCore()
+        }
+    }
+
+    private func startAudioCore() {
         let core = self.core
         audioQueue.async { [weak self] in
             let snap = core.startOrResume()
@@ -109,7 +154,7 @@ final class SineTonePlayer {
         }
     }
 
-    func stop() {
+    private func stopAudioCore() {
         let core = self.core
         let queue = self.audioQueue
         queue.async { [weak self] in

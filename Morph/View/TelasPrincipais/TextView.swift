@@ -240,6 +240,9 @@ struct TextView: View {
         } message: {
             Text(saveAlertMessage ?? "")
         }
+        .onChange(of: saveAlertMessage != nil) { _, showing in
+            tonePlayer?.setSuppressed(showing, reason: "saveAlert", resumeDelay: 0.25)
+        }
         .onChange(of: texto) { _, novo in
             if liveModeEnabled {
                 atualizarDocumento()
@@ -295,6 +298,7 @@ struct TextView: View {
         .onChange(of: filtros.zerarNaoLiterais) { _, _ in recomputarScoresPorPalavra() }
         .onDisappear {
             isDismissingScreen = true
+            tonePlayer?.setSuppressed(false, reason: "saveAlert", resumeDelay: 0.25)
             tarefaInterpretacao?.cancel()
             motor.desligar()
             textInputBridge.session = nil
@@ -498,7 +502,7 @@ struct TextView: View {
             let file = try savedFilesStore.save(document, updating: activeSavedFileID)
             activeSavedFileID = file.id
             savedStateFingerprint = currentSaveStateFingerprint
-            saveAlertMessage = "\(file.name) salvo."
+            saveAlertMessage = "\(file.displayTitle) salvo."
         } catch {
             saveAlertMessage = "Não foi possível salvar o arquivo: \(error.localizedDescription)"
         }

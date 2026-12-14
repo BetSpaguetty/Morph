@@ -3,23 +3,54 @@ import SwiftUI
 struct FilesView: View {
     @Environment(MorphRouter.self) private var router
     @Environment(SavedFilesStore.self) private var savedFilesStore
+    @Environment(CRTBarrelConfig.self) private var crtConfig: CRTBarrelConfig?
     @Environment(SineTonePlayer.self) private var tonePlayer: SineTonePlayer?
 
     @State private var scrollOffset: CGFloat = 0
     @State private var dragStartOffset: CGFloat? = nil
     @State private var viewportHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
+    @State private var filePendingRename: SavedMorphFile? = nil
+    @State private var renameDraft: String = ""
+    @State private var filePendingDeletion: SavedMorphFile? = nil
+    @State private var filePendingExport: SavedMorphFile? = nil
+    @State private var exportProgress: Double? = nil
+    @State private var exportingTitle: String = ""
+    @State private var exportTask: Task<Void, Never>? = nil
+    @State private var exportedVideo: ExportedVideoShareItem? = nil
+    @State private var lastExportedURL: URL? = nil
+    @State private var fileErrorMessage: String? = nil
+
+    private struct ExportedVideoShareItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private static let rowSpacingBase: CGFloat = 8
+    private static let actionButtonWidthBase: CGFloat = 32
+    private static let actionsSpacingBase: CGFloat = 2
+    private static var trailingActionsWidthBase: CGFloat {
+        rowSpacingBase + actionButtonWidthBase * 3 + actionsSpacingBase * 2
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let metrics = RetroFrameMetrics(containerSize: geometry.size)
 
-            VStack(spacing: 0) {
-                header(metrics: metrics)
-                    .zIndex(1)
+            ZStack {
+                VStack(spacing: 0) {
+                    header(metrics: metrics)
+                        .zIndex(1)
 
-                savedFilesList(metrics: metrics)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    savedFilesList(metrics: metrics)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                if let progress = exportProgress {
+                    exportProgressOverlay(progress: progress, scale: metrics.headerScale)
+                        .zIndex(2)
+                        .transition(.opacity)
+                }
             }
             .clipShape(RoundedRectangle(cornerSize: metrics.cornerSize, style: .circular))
             .overlay {
@@ -37,10 +68,73 @@ struct FilesView: View {
             .padding(.horizontal, metrics.horizontalOuterPadding)
             .padding(.vertical, metrics.verticalOuterPadding)
         }
+        .fullScreenCover(item: $filePendingExport) { file in
+            VideoExportOptionsSheet(
+                fileTitle: file.displayTitle,
+                crtVisual: MorphExportCRTVisual(config: crtConfig),
+                onCancel: {
+                    filePendingExport = nil
+                },
+                onConfirm: { style in
+                    filePendingExport = nil
+                    iniciarExportacao(file, style: style)
+                }
+            )
+            .presentationBackground(Color.black.opacity(0.45))
+        }
+        .sheet(item: $exportedVideo, onDismiss: limparVideoTemporario) { item in
+            ActivityShareSheet(items: [item.url])
+                .ignoresSafeArea()
+        }
+        .alert("Renomear arquivo", isPresented: Binding(
+            get: { filePendingRename != nil },
+            set: { if !$0 { filePendingRename = nil } }
+        )) {
+            TextField("Nome do arquivo", text: $renameDraft)
+            Button("Salvar") {
+                if let file = filePendingRename {
+                    confirmarRenomeacao(file)
+                }
+            }
+            Button("Cancelar", role: .cancel) {
+                filePendingRename = nil
+            }
+        } message: {
+            Text("Digite o novo nome para o arquivo.")
+        }
+        .alert("Excluir arquivo?", isPresented: Binding(
+            get: { filePendingDeletion != nil },
+            set: { if !$0 { filePendingDeletion = nil } }
+        )) {
+            Button("Excluir", role: .destructive) {
+                if let file = filePendingDeletion {
+                    confirmarExclusao(file)
+                }
+            }
+            Button("Cancelar", role: .cancel) {
+                filePendingDeletion = nil
+            }
+        } message: {
+            Text("Deseja excluir \(filePendingDeletion?.displayTitle ?? "")? Esta ação não pode ser desfeita.")
+        }
+        .alert("Arquivo", isPresented: Binding(
+            get: { fileErrorMessage != nil },
+            set: { if !$0 { fileErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { fileErrorMessage = nil }
+        } message: {
+            Text(fileErrorMessage ?? "")
+        }
         .onAppear {
+            tonePlayer?.setSuppressed(true, reason: "filesScreen")
             savedFilesStore.reload()
             scrollOffset = 0
             dragStartOffset = nil
+        }
+        .onDisappear {
+            cancelarExportacao()
+            limparVideoTemporario()
+            tonePlayer?.setSuppressed(false, reason: "filesScreen", resumeDelay: 0.35)
         }
     }
 
@@ -93,9 +187,10 @@ struct FilesView: View {
                 Spacer()
                 Text("date")
                     .font(FontRegistrationManager.chicago(size: 24 * metrics.headerScale).bold())
+                    .padding(.trailing, Self.trailingActionsWidthBase * metrics.headerScale)
             }
             .foregroundStyle(RetroTerminalStyle.ink)
-            .padding(.horizontal, 6 * metrics.headerScale)
+            .padding(.leading, 6 * metrics.headerScale)
             .padding(.bottom, 10 * metrics.headerScale)
 
             separator
@@ -112,17 +207,30 @@ struct FilesView: View {
                             .padding(.horizontal, 6 * metrics.headerScale)
                     } else {
                         ForEach(savedFilesStore.files) { file in
-                            SavedFileRow(file: file, scale: metrics.headerScale) {
-                                let openFile = {
-                                    guard router.current == .files else { return }
+                            SavedFileRow(
+                                file: file,
+                                scale: metrics.headerScale,
+                                rowSpacing: Self.rowSpacingBase * metrics.headerScale,
+                                actionButtonWidth: Self.actionButtonWidthBase * metrics.headerScale,
+                                actionsSpacing: Self.actionsSpacingBase * metrics.headerScale,
+                                onSelect: {
+                                    guard exportProgress == nil, router.current == .files else { return }
                                     router.push(.editor(fileID: file.id))
+                                },
+                                onShare: {
+                                    guard exportProgress == nil else { return }
+                                    filePendingExport = file
+                                },
+                                onRename: {
+                                    guard exportProgress == nil else { return }
+                                    renameDraft = file.displayTitle
+                                    filePendingRename = file
+                                },
+                                onDelete: {
+                                    guard exportProgress == nil else { return }
+                                    filePendingDeletion = file
                                 }
-                                if let tonePlayer {
-                                    tonePlayer.duckAndPerform(hold: 0.40, action: openFile)
-                                } else {
-                                    openFile()
-                                }
-                            }
+                            )
                         }
                     }
                 }
@@ -130,6 +238,10 @@ struct FilesView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     if abs(contentHeight - height) > 0.5 {
                         contentHeight = height
+                        let nextMaxScroll = max(0, height - viewportHeight)
+                        if scrollOffset > nextMaxScroll {
+                            scrollOffset = nextMaxScroll
+                        }
                     }
                 }
                 .offset(y: -clampedOffset)
@@ -167,39 +279,232 @@ struct FilesView: View {
             .fill(RetroTerminalStyle.ink.opacity(0.48))
             .frame(height: 1.5)
     }
+
+    private func exportProgressOverlay(progress: Double, scale: CGFloat) -> some View {
+        let clamped = min(1, max(0, progress))
+        return ZStack {
+            // Bloqueia toques na lista sem criar mancha escura recortada dentro da moldura CRT.
+            Color.clear
+                .contentShape(Rectangle())
+
+            VStack(spacing: 12 * scale) {
+                Text("Gerando vídeo… \(Int((clamped * 100).rounded()))%")
+                    .font(FontRegistrationManager.chicago(size: 16 * scale).bold())
+                    .foregroundStyle(RetroTerminalStyle.ink)
+                    .monospacedDigit()
+
+                if !exportingTitle.isEmpty {
+                    Text(exportingTitle)
+                        .font(FontRegistrationManager.chicago(size: 12 * scale))
+                        .foregroundStyle(RetroTerminalStyle.ink.opacity(0.78))
+                        .lineLimit(1)
+                }
+
+                // Barra 100% SwiftUI (UIProgressView não é rasterizado dentro do .layerEffect Metal do CRT).
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .fill(RetroTerminalStyle.ink.opacity(0.16))
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .fill(RetroTerminalStyle.ink)
+                            .frame(width: barGeo.size.width * clamped)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4 * scale, style: .continuous)
+                            .stroke(RetroTerminalStyle.ink.opacity(0.72), lineWidth: 1.2)
+                    )
+                }
+                .frame(width: 220 * scale, height: 12 * scale)
+
+                Button {
+                    cancelarExportacao()
+                } label: {
+                    Text("Cancelar")
+                        .font(FontRegistrationManager.chicago(size: 13 * scale))
+                        .foregroundStyle(RetroTerminalStyle.ink)
+                        .padding(.horizontal, 14 * scale)
+                        .padding(.vertical, 6 * scale)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6 * scale, style: .continuous)
+                                .stroke(RetroTerminalStyle.ink, lineWidth: 1.5)
+                        )
+                        .contentShape(Rectangle())
+                        .crtHitAdjusted()
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 22 * scale)
+            .padding(.vertical, 18 * scale)
+            .background(
+                RoundedRectangle(cornerRadius: 12 * scale, style: .continuous)
+                    .fill(Color(red: 238.0 / 255, green: 230.0 / 255, blue: 184.0 / 255).opacity(0.98))
+                    .stroke(RetroTerminalStyle.ink, lineWidth: max(1.5, 2 * scale))
+                    .shadow(color: Color.black.opacity(0.22), radius: 10 * scale, y: 4 * scale)
+            )
+            .padding(.horizontal, 24 * scale)
+        }
+    }
+
+    private func iniciarExportacao(_ file: SavedMorphFile, style: MorphVideoExportStyle) {
+        let document: SavedMorphDocument
+        do {
+            document = try savedFilesStore.document(for: file.id)
+        } catch {
+            fileErrorMessage = "Não foi possível ler o arquivo para exportar: \(error.localizedDescription)"
+            return
+        }
+
+        limparVideoTemporario()
+        cancelarExportacao()
+
+        let title = file.displayTitle
+        let crtVisual = MorphExportCRTVisual(config: crtConfig)
+        exportingTitle = title
+        exportProgress = 0.0
+
+        exportTask = Task {
+            do {
+                // Aguarda o fechamento do pop-up de opções antes de iniciar a captura offscreen.
+                try await Task.sleep(for: .milliseconds(220))
+                let url = try await MorphVideoExporter.export(
+                    document: document,
+                    title: title,
+                    style: style,
+                    crtVisual: crtVisual,
+                    onProgress: { value in
+                        exportProgress = value
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                exportProgress = nil
+                exportTask = nil
+                lastExportedURL = url
+                exportedVideo = ExportedVideoShareItem(url: url)
+            } catch is CancellationError {
+                exportProgress = nil
+                exportTask = nil
+            } catch {
+                exportProgress = nil
+                exportTask = nil
+                fileErrorMessage = "Não foi possível exportar o vídeo: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func cancelarExportacao() {
+        exportTask?.cancel()
+        exportTask = nil
+        exportProgress = nil
+    }
+
+    private func limparVideoTemporario() {
+        if let url = lastExportedURL {
+            try? FileManager.default.removeItem(at: url)
+            lastExportedURL = nil
+        }
+    }
+
+    private func confirmarRenomeacao(_ file: SavedMorphFile) {
+        let novoNome = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        filePendingRename = nil
+        guard !novoNome.isEmpty else {
+            fileErrorMessage = "Digite um nome para o arquivo."
+            return
+        }
+        do {
+            try savedFilesStore.rename(id: file.id, to: novoNome)
+        } catch {
+            fileErrorMessage = "Não foi possível renomear o arquivo: \(error.localizedDescription)"
+        }
+    }
+
+    private func confirmarExclusao(_ file: SavedMorphFile) {
+        filePendingDeletion = nil
+        do {
+            try savedFilesStore.delete(id: file.id)
+        } catch {
+            fileErrorMessage = "Não foi possível excluir o arquivo: \(error.localizedDescription)"
+        }
+    }
 }
 
 /// Linha selecionável que representa um arquivo persistido no aplicativo.
 private struct SavedFileRow: View {
     let file: SavedMorphFile
     let scale: CGFloat
+    let rowSpacing: CGFloat
+    let actionButtonWidth: CGFloat
+    let actionsSpacing: CGFloat
     let onSelect: () -> Void
+    let onShare: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
 
     var body: some View {
-        Button(action: onSelect) {
-            VStack(spacing: 0) {
-                HStack {
-                    Text(file.name)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 12 * scale)
-                    Text(dateLabel)
-                        .monospacedDigit()
+        VStack(spacing: 0) {
+            HStack(spacing: rowSpacing) {
+                Button(action: onSelect) {
+                    HStack {
+                        Text(file.displayTitle)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 12 * scale)
+                        Text(dateLabel)
+                            .monospacedDigit()
+                    }
+                    .font(FontRegistrationManager.chicago(size: 16 * scale))
+                    .foregroundStyle(RetroTerminalStyle.ink)
+                    .padding(.leading, 6 * scale)
+                    .padding(.vertical, 10 * scale)
+                    .contentShape(Rectangle())
+                    .crtHitAdjusted()
                 }
-                .font(FontRegistrationManager.chicago(size: 16 * scale))
-                .foregroundStyle(RetroTerminalStyle.ink)
-                .padding(.horizontal, 6 * scale)
-                .padding(.vertical, 10 * scale)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(file.displayTitle), salvo em \(dateLabel)")
 
-                Rectangle()
-                    .fill(RetroTerminalStyle.ink.opacity(0.48))
-                    .frame(height: 1.5)
+                HStack(spacing: actionsSpacing) {
+                    Button(action: onShare) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15 * scale, weight: .semibold))
+                            .foregroundStyle(RetroTerminalStyle.ink)
+                            .frame(width: actionButtonWidth, height: 36 * scale)
+                            .contentShape(Rectangle())
+                            .crtHitAdjusted()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Compartilhar vídeo de \(file.displayTitle)")
+
+                    Button(action: onRename) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 15 * scale, weight: .semibold))
+                            .foregroundStyle(RetroTerminalStyle.ink)
+                            .frame(width: actionButtonWidth, height: 36 * scale)
+                            .contentShape(Rectangle())
+                            .crtHitAdjusted()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Renomear \(file.displayTitle)")
+
+                    Button(action: onDelete) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15 * scale, weight: .semibold))
+                            .foregroundStyle(RetroTerminalStyle.ink)
+                            .frame(width: actionButtonWidth, height: 36 * scale)
+                            .contentShape(Rectangle())
+                            .crtHitAdjusted()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Excluir \(file.displayTitle)")
+                }
             }
+
+            Rectangle()
+                .fill(RetroTerminalStyle.ink.opacity(0.48))
+                .frame(height: 1.5)
         }
-        .buttonStyle(.plain)
-        .crtHitAdjusted()
-        .accessibilityLabel("\(file.name), salvo em \(dateLabel)")
     }
 
     private static let dateFormatter: DateFormatter = {

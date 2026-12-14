@@ -61,15 +61,9 @@ struct HomeView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    let openFiles = {
-                        guard router.current == nil else { return }
-                        router.push(.files)
-                    }
-                    if let tonePlayer {
-                        tonePlayer.duckAndPerform(hold: 0.30, action: openFiles)
-                    } else {
-                        openFiles()
-                    }
+                    guard router.current == nil else { return }
+                    tonePlayer?.setSuppressed(true, reason: "filesScreen")
+                    router.push(.files)
                 } label: {
                     Image("botao_files")
                         .resizable()

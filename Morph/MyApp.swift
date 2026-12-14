@@ -12,6 +12,7 @@ import SwiftUI
         SineTonePlayer.runSelfCheck()
         MorphVirtualKeyboardView.verifyKeyboardMathOnce()
         SavedFilesStore.runSelfCheck()
+        MorphVideoExporter.runSelfCheck()
         #endif
     }
 
